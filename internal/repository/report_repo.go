@@ -74,10 +74,10 @@ func (r *ReportRepo) SalesReport(ctx context.Context, startDate, endDate string)
 	}
 
 	summary := map[string]interface{}{
-		"total_sales":       totalSales,
-		"total_orders":      count,
-		"period_start":      startDate,
-		"period_end":        endDate,
+		"total_sales":  totalSales,
+		"total_orders": count,
+		"period_start": startDate,
+		"period_end":   endDate,
 	}
 	return report, summary, nil
 }
@@ -107,10 +107,10 @@ func (r *ReportRepo) PurchaseReport(ctx context.Context, startDate, endDate stri
 	}
 
 	summary := map[string]interface{}{
-		"total_purchases":   totalPurchases,
-		"total_orders":      count,
-		"period_start":      startDate,
-		"period_end":        endDate,
+		"total_purchases": totalPurchases,
+		"total_orders":    count,
+		"period_start":    startDate,
+		"period_end":      endDate,
 	}
 	return report, summary, nil
 }
@@ -141,8 +141,8 @@ func (r *ReportRepo) InventoryReport(ctx context.Context) ([]InventoryReportRow,
 	}
 
 	summary := map[string]interface{}{
-		"total_items":       totalItems,
-		"total_value":       totalValue,
+		"total_items": totalItems,
+		"total_value": totalValue,
 	}
 	return report, summary, nil
 }
@@ -306,12 +306,17 @@ func (r *ReportRepo) ProfitLossReport(ctx context.Context, startDate, endDate st
 	}
 
 	return map[string]interface{}{
-		"period_start":   startDate,
-		"period_end":     endDate,
-		"revenue":        revenue,
-		"expenses":       expenses,
-		"net_profit":     revenue - expenses,
-		"profit_margin":  func() float64 { if revenue > 0 { return (revenue - expenses) / revenue * 100 }; return 0 }(),
+		"period_start": startDate,
+		"period_end":   endDate,
+		"revenue":      revenue,
+		"expenses":     expenses,
+		"net_profit":   revenue - expenses,
+		"profit_margin": func() float64 {
+			if revenue > 0 {
+				return (revenue - expenses) / revenue * 100
+			}
+			return 0
+		}(),
 	}, nil
 }
 
@@ -372,14 +377,14 @@ func (r *ReportRepo) BalanceSheetReport(ctx context.Context, asOfDate string) (i
 	}
 
 	return map[string]interface{}{
-		"as_of_date":        asOfDate,
-		"assets":            assets,
-		"total_assets":      totalAssets,
-		"liabilities":       liabilities,
-		"total_liabilities": totalLiabilities,
-		"equity":            equity,
-		"total_equity":      totalEquity,
+		"as_of_date":                   asOfDate,
+		"assets":                       assets,
+		"total_assets":                 totalAssets,
+		"liabilities":                  liabilities,
+		"total_liabilities":            totalLiabilities,
+		"equity":                       equity,
+		"total_equity":                 totalEquity,
 		"total_liabilities_and_equity": totalLiabilities + totalEquity,
-		"is_balanced":       fmt.Sprintf("%.2f", totalAssets) == fmt.Sprintf("%.2f", totalLiabilities+totalEquity),
+		"is_balanced":                  fmt.Sprintf("%.2f", totalAssets) == fmt.Sprintf("%.2f", totalLiabilities+totalEquity),
 	}, nil
 }

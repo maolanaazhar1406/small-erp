@@ -10,7 +10,9 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
   - Balance sheet sekarang menghitung jurnal hanya sampai tanggal laporan dan menyertakan akun induk jika memiliki posting langsung.
   - Frontend mengirim `as_of_date` untuk neraca; laporan laba-rugi tetap memakai rentang tanggal.
 - **Validation**
-  - Detail verifikasi dicatat setelah menjalankan tes backend dan frontend.
+  - Integration test dengan PostgreSQL sementara memastikan posting akun induk terlihat, transaksi setelah tanggal neraca tidak dihitung, dan neraca tetap seimbang.
+  - `go test ./... -count=1`, integration test khusus laporan, dan `go build` lulus.
+  - `npm test` lulus; build frontend berhasil dan `git diff --check` bersih pada kedua repository.
 
 ### 2026-12-28 — Tambahan dokumentasi agent dan riwayat perubahan
 
