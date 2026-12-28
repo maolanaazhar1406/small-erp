@@ -4,6 +4,14 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
 
 ## Unreleased
 
+### 2026-12-28 — Perbaikan laporan neraca saldo awal
+
+- **Fixed**
+  - Balance sheet sekarang menghitung jurnal hanya sampai tanggal laporan dan menyertakan akun induk jika memiliki posting langsung.
+  - Frontend mengirim `as_of_date` untuk neraca; laporan laba-rugi tetap memakai rentang tanggal.
+- **Validation**
+  - Detail verifikasi dicatat setelah menjalankan tes backend dan frontend.
+
 ### 2026-12-28 — Tambahan dokumentasi agent dan riwayat perubahan
 
 - **Added**

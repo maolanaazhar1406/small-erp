@@ -267,7 +267,7 @@ Authorization: Bearer <token>
 | GET | `/api/v1/reports/accounts-receivable` | AR report |
 | GET | `/api/v1/reports/cash-flow` | Cash flow |
 | GET | `/api/v1/reports/profit-loss` | Profit & Loss |
-| GET | `/api/v1/reports/balance-sheet` | Balance Sheet |
+| GET | `/api/v1/reports/balance-sheet?as_of_date=YYYY-MM-DD` | Balance Sheet as of a date |
 
 ### Example: Full Procurement Workflow
 

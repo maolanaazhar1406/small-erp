@@ -317,15 +317,22 @@ func (r *ReportRepo) ProfitLossReport(ctx context.Context, startDate, endDate st
 
 // BalanceSheetReport based on accounting equation: Assets = Liabilities + Equity
 func (r *ReportRepo) BalanceSheetReport(ctx context.Context, asOfDate string) (interface{}, error) {
-	// Get balances by account type from all journal entries up to asOfDate
+	// Include parent accounts only when they have direct postings. Keeping
+	// postings in a date-filtered subquery also prevents future entries from
+	// leaking into this point-in-time report.
 	rows, err := r.db.Query(ctx,
-		`SELECT coa.code, coa.name, coa.account_type,
-		        COALESCE(SUM(jel.debit), 0) as total_debit,
-		        COALESCE(SUM(jel.credit), 0) as total_credit
+		`WITH posted_lines AS (
+		    SELECT jel.account_id, jel.debit, jel.credit
+		    FROM journal_entry_lines jel
+		    JOIN journal_entries je ON je.id = jel.journal_entry_id
+		    WHERE je.entry_date <= $1
+		 )
+		 SELECT coa.code, coa.name, coa.account_type,
+		        COALESCE(SUM(pl.debit), 0) as total_debit,
+		        COALESCE(SUM(pl.credit), 0) as total_credit
 		 FROM chart_of_accounts coa
-		 LEFT JOIN journal_entry_lines jel ON coa.id = jel.account_id
-		 LEFT JOIN journal_entries je ON jel.journal_entry_id = je.id AND je.entry_date <= $1
-		 WHERE coa.parent_id IS NOT NULL
+		 LEFT JOIN posted_lines pl ON coa.id = pl.account_id
+		 WHERE coa.parent_id IS NOT NULL OR pl.account_id IS NOT NULL
 		 GROUP BY coa.id, coa.code, coa.name, coa.account_type
 		 ORDER BY coa.code`, asOfDate)
 	if err != nil {
