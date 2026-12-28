@@ -13,6 +13,17 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
   - Prosedur pengerjaan perubahan wajib mencatat fitur, bug fix, infrastructure, security, testing, dan dokumentasi.
 - **Checklist**
   - Checklist pertama pada `AGENTS.md` telah diverifikasi: perubahan saat ini hanya mencakup dokumentasi dan tidak mengubah kode aplikasi.
+  - Checklist kedua telah diverifikasi: pemeriksaan pola credential pada `AGENTS.md` dan `CHANGELOG.md` tidak menemukan secret atau password baru.
+  - Checklist ketiga telah diverifikasi: tidak ada file Go yang berubah, sehingga `gofmt` tidak diperlukan.
+  - Checklist keempat telah diverifikasi: `go test ./... -count=1`, integration test, smoke test, dan build server lulus.
+  - Setelah smoke workflow procurement, sales, dan payment, P&L menunjukkan revenue 1.250.000, expenses 750.000, net profit 500.000; balance sheet menunjukkan assets 127.000.000 dan liabilities + equity 127.000.000 (`is_balanced: true`).
+  - Pemeriksaan neraca pada `as_of_date=2020-01-01` menemukan defect: transaksi bertanggal 2026 ikut dihitung. Temuan dicatat untuk perbaikan terpisah; kode laporan belum diubah pada update validasi ini.
+  - Checklist kelima tidak berlaku: tidak ada migration yang ditambahkan atau diubah pada update ini, sehingga tidak ada migration baru untuk menjalankan `up`/`down`.
+  - Checklist keenam telah diverifikasi: smoke test dan integration test dijalankan pada stack uji sementara dan keduanya lulus.
+  - Checklist ketujuh tidak berlaku: perubahan hanya pada dokumentasi panduan dan changelog; API serta setup tidak berubah sehingga README tidak perlu diperbarui.
+  - Checklist kedelapan telah diverifikasi: seluruh hasil dan status checklist sampai tahap ini sudah tercatat di bagian `Unreleased`.
+  - Checklist kesembilan telah diverifikasi: container stack evaluasi, binary di `/tmp/small-erp-server`, dan binary `./server` tidak tersisa.
+  - Checklist kesepuluh telah diverifikasi: diff akhir hanya berisi dokumentasi yang dimaksud dan `git diff --check` bersih.
 
 ### 2026-12-28 — Dokumentasi hasil analisis project
 
@@ -27,6 +38,7 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
   - Tabel `audit_logs` belum dibuat karena `audit_logs.up.sql` tidak mengikuti pola migrasi bernomor.
   - Middleware audit menghasilkan error `relation "audit_logs" does not exist`.
   - Docker Compose memerlukan `.env` atau `--env-file .env.example`; validasi tanpa env menghasilkan variabel kosong.
+  - Neraca memasukkan jurnal masa depan meskipun `as_of_date` lebih awal dari tanggal transaksi.
 - **Security**
   - Refresh token memakai cookie HttpOnly, tetapi belum memiliki persistence atau server-side revocation.
 - **Infrastructure**

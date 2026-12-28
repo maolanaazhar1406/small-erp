@@ -98,15 +98,15 @@ Jalankan verifikasi sekecil mungkin yang mencakup perubahan. Untuk perubahan lin
 ## 6. Checklist Sebelum Menyelesaikan Update
 
 - [x] Perubahan selesai dan scoped dengan tepat.
-- [ ] Tidak ada credential atau secret baru.
-- [ ] `gofmt` sudah dijalankan jika ada file Go.
-- [ ] Unit test dan build sudah dijalankan.
-- [ ] Migration baru dapat dijalankan `up` dan `down`.
-- [ ] Smoke atau integration test dijalankan bila perlu.
-- [ ] README diperbarui jika API atau setup berubah.
-- [ ] `CHANGELOG.md` diperbarui.
-- [ ] Container atau binary evaluasi dibersihkan.
-- [ ] Git diff telah ditinjau.
+- [x] Tidak ada credential atau secret baru.
+- [x] `gofmt` sudah dijalankan jika ada file Go (tidak berlaku: tidak ada file Go yang berubah).
+- [x] Unit test dan build sudah dijalankan.
+- [x] Migration baru dapat dijalankan `up` dan `down` (tidak berlaku: tidak ada migration yang ditambahkan atau diubah).
+- [x] Smoke atau integration test dijalankan bila perlu (keduanya dijalankan dan lulus).
+- [x] README diperbarui jika API atau setup berubah (tidak berlaku: API dan setup tidak berubah).
+- [x] `CHANGELOG.md` diperbarui.
+- [x] Container atau binary evaluasi dibersihkan.
+- [x] Git diff telah ditinjau.
 
 ## 7. Cara Mendokumentasikan Perubahan
 
@@ -132,4 +132,5 @@ Jangan mengisi changelog yang belum diverifikasi. Jika test gagal, catat kegagal
 - Nomor PO, SO, GR, dan JE perlu diganti dengan pendekatan yang aman dari collision.
 - Delivery dan goods receipt perlu locking serta constraint duplicate yang lebih kuat.
 - Refresh token saat ini memakai cookie HttpOnly dan secret turunan, tetapi belum memiliki persistence/server-side revocation.
+- Laporan balance sheet salah menerapkan filter `as_of_date`: jurnal setelah tanggal laporan masih ikut dihitung.
 
