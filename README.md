@@ -245,7 +245,7 @@ Authorization: Bearer <token>
 | PATCH | `/api/v1/purchase-orders/{id}/status` | Update PO status |
 | GET/POST | `/api/v1/goods-receipts` | List/Create goods receipts |
 | **Inventory** | | |
-| GET | `/api/v1/inventory` | Current stock balances |
+| GET | `/api/v1/inventory` | Stock balances with `available_quantity` after draft/confirmed SO reservations |
 | GET | `/api/v1/inventory/movements` | Stock movement history |
 | POST | `/api/v1/inventory/adjustments` | Create stock adjustment |
 | **Sales** | | |

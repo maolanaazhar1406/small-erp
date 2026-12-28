@@ -2,9 +2,12 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/user/small-erp/internal/model"
 )
@@ -24,6 +27,97 @@ func (r *SalesRepo) generateSONumber(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("SO-%s-%04d", time.Now().Format("20060102"), count), nil
+}
+
+func validateSalesOrderStock(items []model.CreateSalesOrderItemRequest, available map[int]float64) error {
+	required := make(map[int]float64)
+	for _, item := range items {
+		if item.ProductID <= 0 {
+			return fmt.Errorf("product is required")
+		}
+		if item.Quantity <= 0 {
+			return fmt.Errorf("quantity for product %d must be greater than zero", item.ProductID)
+		}
+		required[item.ProductID] += item.Quantity
+	}
+
+	for productID, quantity := range required {
+		if quantity > available[productID] {
+			return fmt.Errorf("insufficient available stock for product %d: available %.2f, requested %.2f",
+				productID, available[productID], quantity)
+		}
+	}
+	return nil
+}
+
+func deductInventory(ctx context.Context, tx pgx.Tx, productID int, quantity float64) error {
+	if quantity <= 0 {
+		return fmt.Errorf("quantity for product %d must be greater than zero", productID)
+	}
+	var remaining float64
+	err := tx.QueryRow(ctx,
+		`UPDATE inventory SET quantity = quantity - $1, last_updated = NOW()
+		 WHERE product_id = $2 AND quantity >= $1
+		 RETURNING quantity`,
+		quantity, productID).Scan(&remaining)
+	if errors.Is(err, pgx.ErrNoRows) {
+		var currentQty float64
+		if stockErr := tx.QueryRow(ctx,
+			`SELECT quantity FROM inventory WHERE product_id = $1`, productID).Scan(&currentQty); stockErr != nil {
+			return fmt.Errorf("product %d not found in inventory", productID)
+		}
+		return fmt.Errorf("insufficient stock for product %d: available %.2f, required %.2f",
+			productID, currentQty, quantity)
+	}
+	return err
+}
+
+func validateAndLockSalesOrderStock(ctx context.Context, tx pgx.Tx, items []model.CreateSalesOrderItemRequest, excludeOrderID int) error {
+	productIDs := make(map[int]struct{})
+	for _, item := range items {
+		productIDs[item.ProductID] = struct{}{}
+	}
+	orderedProductIDs := make([]int, 0, len(productIDs))
+	for productID := range productIDs {
+		orderedProductIDs = append(orderedProductIDs, productID)
+	}
+	sort.Ints(orderedProductIDs)
+
+	availableByProduct := make(map[int]float64, len(productIDs))
+	for _, productID := range orderedProductIDs {
+		if productID <= 0 {
+			return fmt.Errorf("product is required")
+		}
+		var onHand, reserved float64
+		err := tx.QueryRow(ctx,
+			`SELECT quantity FROM inventory WHERE product_id = $1 FOR UPDATE`, productID).Scan(&onHand)
+		if errors.Is(err, pgx.ErrNoRows) {
+			availableByProduct[productID] = 0
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("failed to check stock for product %d: %w", productID, err)
+		}
+
+		err = tx.QueryRow(ctx,
+			`SELECT COALESCE(SUM(soi.quantity), 0)
+			 FROM sales_order_items soi
+			 JOIN sales_orders so ON so.id = soi.so_id
+			 WHERE soi.product_id = $1
+			   AND so.status IN ('draft', 'confirmed')
+			   AND so.id <> $2`,
+			productID, excludeOrderID).Scan(&reserved)
+		if err != nil {
+			return fmt.Errorf("failed to check reserved stock for product %d: %w", productID, err)
+		}
+
+		available := onHand - reserved
+		if available < 0 {
+			available = 0
+		}
+		availableByProduct[productID] = available
+	}
+	return validateSalesOrderStock(items, availableByProduct)
 }
 
 func (r *SalesRepo) List(ctx context.Context, page, perPage int, q string) ([]model.SalesOrder, int, error) {
@@ -103,6 +197,10 @@ func (r *SalesRepo) Create(ctx context.Context, req model.CreateSalesOrderReques
 	}
 	defer tx.Rollback(ctx)
 
+	if err := validateAndLockSalesOrderStock(ctx, tx, req.Items, 0); err != nil {
+		return nil, err
+	}
+
 	soNumber, err := r.generateSONumber(ctx)
 	if err != nil {
 		return nil, err
@@ -146,12 +244,18 @@ func (r *SalesRepo) Update(ctx context.Context, id int, req model.UpdateSalesOrd
 	defer tx.Rollback(ctx)
 
 	var status string
-	err = tx.QueryRow(ctx, `SELECT status FROM sales_orders WHERE id = $1`, id).Scan(&status)
+	err = tx.QueryRow(ctx, `SELECT status FROM sales_orders WHERE id = $1 FOR UPDATE`, id).Scan(&status)
 	if err != nil {
 		return nil, err
 	}
 	if status != "draft" {
 		return nil, fmt.Errorf("can only update sales orders in draft status")
+	}
+
+	if len(req.Items) > 0 {
+		if err := validateAndLockSalesOrderStock(ctx, tx, req.Items, id); err != nil {
+			return nil, err
+		}
 	}
 
 	if req.CustomerID != 0 || req.OrderDate != "" || req.Notes != "" {
@@ -219,7 +323,7 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 	defer tx.Rollback(ctx)
 
 	var currentStatus string
-	err = tx.QueryRow(ctx, `SELECT status FROM sales_orders WHERE id = $1`, id).Scan(&currentStatus)
+	err = tx.QueryRow(ctx, `SELECT status FROM sales_orders WHERE id = $1 FOR UPDATE`, id).Scan(&currentStatus)
 	if err != nil {
 		return err
 	}
@@ -250,7 +354,8 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 		// Get SO items
 		rows, err := tx.Query(ctx,
 			`SELECT soi.product_id, soi.quantity, p.cost FROM sales_order_items soi
-			 JOIN products p ON soi.product_id = p.id WHERE soi.so_id = $1`, id)
+			 JOIN products p ON soi.product_id = p.id WHERE soi.so_id = $1
+			 ORDER BY soi.product_id`, id)
 		if err != nil {
 			return err
 		}
@@ -273,21 +378,8 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 
 		var totalCOGS float64
 		for _, item := range items {
-			// Check sufficient stock
-			var currentQty float64
-			err = tx.QueryRow(ctx, `SELECT quantity FROM inventory WHERE product_id = $1`, item.ProductID).Scan(&currentQty)
-			if err != nil {
-				return fmt.Errorf("product %d not found in inventory", item.ProductID)
-			}
-			if currentQty < item.Quantity {
-				return fmt.Errorf("insufficient stock for product %d: available %.2f, required %.2f", item.ProductID, currentQty, item.Quantity)
-			}
-
-			// Deduct inventory
-			_, err = tx.Exec(ctx,
-				`UPDATE inventory SET quantity = quantity - $1, last_updated = NOW() WHERE product_id = $2`,
-				item.Quantity, item.ProductID)
-			if err != nil {
+			// Deduct only when enough stock remains; the condition is checked atomically.
+			if err = deductInventory(ctx, tx, item.ProductID, item.Quantity); err != nil {
 				return err
 			}
 

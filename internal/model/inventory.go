@@ -8,6 +8,7 @@ type Inventory struct {
 	ProductCode string    `json:"product_code,omitempty"`
 	ProductName string    `json:"product_name,omitempty"`
 	Quantity    float64   `json:"quantity"`
+	Available   float64   `json:"available_quantity"`
 	LastUpdated time.Time `json:"last_updated"`
 }
 

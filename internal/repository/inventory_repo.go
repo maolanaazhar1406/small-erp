@@ -25,7 +25,15 @@ func (r *InventoryRepo) List(ctx context.Context, page, perPage int) ([]model.In
 
 	offset := (page - 1) * perPage
 	rows, err := r.db.Query(ctx,
-		`SELECT i.id, i.product_id, p.code, p.name, i.quantity, i.last_updated
+		`SELECT i.id, i.product_id, p.code, p.name, i.quantity,
+		        GREATEST(i.quantity - COALESCE((
+		            SELECT SUM(soi.quantity)
+		            FROM sales_order_items soi
+		            JOIN sales_orders so ON so.id = soi.so_id
+		            WHERE soi.product_id = i.product_id
+		              AND so.status IN ('draft', 'confirmed')
+		        ), 0), 0) AS available_quantity,
+		        i.last_updated
 		 FROM inventory i JOIN products p ON i.product_id = p.id
 		 ORDER BY p.name LIMIT $1 OFFSET $2`, perPage, offset)
 	if err != nil {
@@ -36,7 +44,8 @@ func (r *InventoryRepo) List(ctx context.Context, page, perPage int) ([]model.In
 	var inventory []model.Inventory
 	for rows.Next() {
 		var inv model.Inventory
-		if err := rows.Scan(&inv.ID, &inv.ProductID, &inv.ProductCode, &inv.ProductName, &inv.Quantity, &inv.LastUpdated); err != nil {
+		if err := rows.Scan(&inv.ID, &inv.ProductID, &inv.ProductCode, &inv.ProductName,
+			&inv.Quantity, &inv.Available, &inv.LastUpdated); err != nil {
 			return nil, 0, err
 		}
 		inventory = append(inventory, inv)
@@ -47,10 +56,19 @@ func (r *InventoryRepo) List(ctx context.Context, page, perPage int) ([]model.In
 func (r *InventoryRepo) GetByProductID(ctx context.Context, productID int) (*model.Inventory, error) {
 	inv := &model.Inventory{}
 	err := r.db.QueryRow(ctx,
-		`SELECT i.id, i.product_id, p.code, p.name, i.quantity, i.last_updated
+		`SELECT i.id, i.product_id, p.code, p.name, i.quantity,
+		        GREATEST(i.quantity - COALESCE((
+		            SELECT SUM(soi.quantity)
+		            FROM sales_order_items soi
+		            JOIN sales_orders so ON so.id = soi.so_id
+		            WHERE soi.product_id = i.product_id
+		              AND so.status IN ('draft', 'confirmed')
+		        ), 0), 0) AS available_quantity,
+		        i.last_updated
 		 FROM inventory i JOIN products p ON i.product_id = p.id
 		 WHERE i.product_id = $1`, productID).Scan(
-		&inv.ID, &inv.ProductID, &inv.ProductCode, &inv.ProductName, &inv.Quantity, &inv.LastUpdated)
+		&inv.ID, &inv.ProductID, &inv.ProductCode, &inv.ProductName,
+		&inv.Quantity, &inv.Available, &inv.LastUpdated)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +129,7 @@ func (r *InventoryRepo) CreateAdjustment(ctx context.Context, req model.StockAdj
 
 	// Check current stock
 	var currentQty float64
-	err = tx.QueryRow(ctx, `SELECT quantity FROM inventory WHERE product_id = $1`, req.ProductID).Scan(&currentQty)
+	err = tx.QueryRow(ctx, `SELECT quantity FROM inventory WHERE product_id = $1 FOR UPDATE`, req.ProductID).Scan(&currentQty)
 	if err != nil {
 		return nil, fmt.Errorf("product not found in inventory: %w", err)
 	}

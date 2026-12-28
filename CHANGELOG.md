@@ -4,6 +4,19 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
 
 ## Unreleased
 
+### 2026-12-28 — Validasi stok penjualan
+
+- **Fixed**
+  - Sales order menolak qty nol/negatif dan jumlah pesanan yang melebihi stok tersedia setelah reservasi draft/confirmed.
+  - Delivery mengurangi stok dengan update bersyarat atomik agar permintaan bersamaan tidak membuat inventory minus.
+- **Changed**
+  - Endpoint inventory menambahkan `available_quantity`, yaitu stok fisik dikurangi kuantitas sales order aktif.
+- **Validation**
+  - Tes unit memeriksa batas stok, qty ganda per produk, dan qty tidak valid.
+  - Tes integrasi PostgreSQL memeriksa reservasi bersamaan, stok tersedia, serta pengurangan stok atomik.
+  - `go test ./... -count=1`, tiga tes integrasi PostgreSQL terpilih, dan build backend lulus.
+  - `npm test` lulus 17/17 dan build frontend berhasil; peringatan ukuran chunk Vite yang sudah ada tetap muncul.
+
 ### 2026-12-28 — Perbaikan laporan neraca saldo awal
 
 - **Fixed**
