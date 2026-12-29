@@ -97,6 +97,9 @@ type Payment struct {
 	PaymentType     string    `json:"payment_type"`
 	ReferenceID     int       `json:"reference_id"`
 	ReferenceNumber string    `json:"number"`
+	AccountID       *int      `json:"account_id,omitempty"`
+	AccountCode     string    `json:"account_code,omitempty"`
+	AccountName     string    `json:"account_name,omitempty"`
 	Amount          float64   `json:"amount"`
 	PaymentDate     string    `json:"payment_date"`
 	PaymentMethod   string    `json:"payment_method"`
@@ -108,6 +111,7 @@ type Payment struct {
 type CreatePaymentRequest struct {
 	PaymentType   string  `json:"payment_type"`
 	ReferenceID   int     `json:"reference_id"`
+	AccountID     *int    `json:"account_id,omitempty"`
 	Amount        float64 `json:"amount"`
 	PaymentDate   string  `json:"payment_date"`
 	PaymentMethod string  `json:"payment_method"`

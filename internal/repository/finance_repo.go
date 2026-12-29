@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/user/small-erp/internal/model"
 )
@@ -445,14 +446,17 @@ func (r *FinanceRepo) ListPayments(ctx context.Context, page, perPage int, q str
 
 	offset := (page - 1) * perPage
 	rows, err := r.db.Query(ctx,
-		`SELECT p.id, payment_number, payment_type, reference_id, coalesce(po.po_number, so.so_number ) as number, amount, payment_date, payment_method,
+		`SELECT p.id, p.payment_number, p.payment_type, p.reference_id, COALESCE(po.po_number, so.so_number, '') AS number,
+		        p.account_id, COALESCE(coa.code, ''), COALESCE(coa.name, ''),
+		        p.amount, p.payment_date, p.payment_method,
 		        COALESCE(p.notes, ''), COALESCE(p.created_by, 0), p.created_at
 		 FROM payments p
 		 LEFT JOIN purchase_orders po ON p.reference_id = po.id AND p.payment_type = 'payable'
 		 LEFT JOIN sales_orders so ON p.reference_id = so.id AND p.payment_type = 'receivable'
+		 LEFT JOIN chart_of_accounts coa ON p.account_id = coa.id
 		 WHERE ($1 = '' OR p.payment_number ILIKE '%' || $1 || '%' OR p.payment_type ILIKE '%' || $1 || '%'
 		        OR COALESCE(po.po_number, so.so_number, '') ILIKE '%' || $1 || '%')
-		 ORDER BY id DESC LIMIT $2 OFFSET $3`, q, perPage, offset)
+		 ORDER BY p.id DESC LIMIT $2 OFFSET $3`, q, perPage, offset)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -462,7 +466,8 @@ func (r *FinanceRepo) ListPayments(ctx context.Context, page, perPage int, q str
 	for rows.Next() {
 		var p model.Payment
 		var paymentDate time.Time
-		if err := rows.Scan(&p.ID, &p.PaymentNumber, &p.PaymentType, &p.ReferenceID, &p.ReferenceNumber, &p.Amount,
+		if err := rows.Scan(&p.ID, &p.PaymentNumber, &p.PaymentType, &p.ReferenceID, &p.ReferenceNumber,
+			&p.AccountID, &p.AccountCode, &p.AccountName, &p.Amount,
 			&paymentDate, &p.PaymentMethod, &p.Notes, &p.CreatedBy, &p.CreatedAt); err != nil {
 			return nil, 0, err
 		}
@@ -476,13 +481,17 @@ func (r *FinanceRepo) FindPaymentByID(ctx context.Context, id int) (*model.Payme
 	p := &model.Payment{}
 	var paymentDate time.Time
 	err := r.db.QueryRow(ctx,
-		`SELECT p.id, payment_number, payment_type, reference_id, coalesce(po.po_number, so.so_number ) as number, amount, payment_date, payment_method,
+		`SELECT p.id, p.payment_number, p.payment_type, p.reference_id, COALESCE(po.po_number, so.so_number, '') AS number,
+		        p.account_id, COALESCE(coa.code, ''), COALESCE(coa.name, ''),
+		        p.amount, p.payment_date, p.payment_method,
 		        COALESCE(p.notes, ''), COALESCE(p.created_by, 0), p.created_at
 		 FROM payments p
-		 left join purchase_orders po on p.reference_id = po.id and p.payment_type = 'payable'
-		 left join sales_orders so on p.reference_id = so.id and p.payment_type = 'receivable'
+		 LEFT JOIN purchase_orders po ON p.reference_id = po.id AND p.payment_type = 'payable'
+		 LEFT JOIN sales_orders so ON p.reference_id = so.id AND p.payment_type = 'receivable'
+		 LEFT JOIN chart_of_accounts coa ON p.account_id = coa.id
 		 WHERE p.id = $1`, id).Scan(
-		&p.ID, &p.PaymentNumber, &p.PaymentType, &p.ReferenceID, &p.ReferenceNumber, &p.Amount,
+		&p.ID, &p.PaymentNumber, &p.PaymentType, &p.ReferenceID, &p.ReferenceNumber,
+		&p.AccountID, &p.AccountCode, &p.AccountName, &p.Amount,
 		&paymentDate, &p.PaymentMethod, &p.Notes, &p.CreatedBy, &p.CreatedAt)
 	if err != nil {
 		return nil, err
@@ -491,12 +500,64 @@ func (r *FinanceRepo) FindPaymentByID(ctx context.Context, id int) (*model.Payme
 	return p, nil
 }
 
+func validatePaymentAccount(accountType string, isActive bool) error {
+	if !isActive {
+		return fmt.Errorf("selected payment account is inactive")
+	}
+	if accountType != "asset" {
+		return fmt.Errorf("payment account must be an asset account (cash or bank)")
+	}
+	return nil
+}
+
+func resolvePaymentAccount(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...interface{}) pgx.Row
+}, accountID *int, paymentMethod string) (int, string, error) {
+	if accountID != nil && *accountID > 0 {
+		var name, accType string
+		var active bool
+		err := db.QueryRow(ctx,
+			`SELECT name, account_type, is_active FROM chart_of_accounts WHERE id = $1`, *accountID).
+			Scan(&name, &accType, &active)
+		if err != nil {
+			return 0, "", fmt.Errorf("payment account not found")
+		}
+		if err := validatePaymentAccount(accType, active); err != nil {
+			return 0, "", err
+		}
+		return *accountID, name, nil
+	}
+
+	// Fallback when account_id is omitted: cash -> 1100, non-cash -> first active bank (1110..1199) or 1100
+	var id int
+	var name string
+	if paymentMethod != "cash" {
+		err := db.QueryRow(ctx,
+			`SELECT id, name FROM chart_of_accounts
+			 WHERE account_type = 'asset' AND is_active = TRUE AND code LIKE '11%' AND code <> '1100'
+			 ORDER BY code LIMIT 1`).Scan(&id, &name)
+		if err == nil {
+			return id, name, nil
+		}
+	}
+	if err := db.QueryRow(ctx,
+		`SELECT id, name FROM chart_of_accounts WHERE code = '1100'`).Scan(&id, &name); err != nil {
+		return 0, "", fmt.Errorf("cash account (1100) not found: %w", err)
+	}
+	return id, name, nil
+}
+
 func (r *FinanceRepo) CreatePayment(ctx context.Context, req model.CreatePaymentRequest, userID int) (*model.Payment, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+
+	paymentAccountID, paymentAccountName, err := resolvePaymentAccount(ctx, tx, req.AccountID, req.PaymentMethod)
+	if err != nil {
+		return nil, err
+	}
 
 	paymentNumber, err := r.generatePaymentNumber(ctx)
 	if err != nil {
@@ -539,12 +600,19 @@ func (r *FinanceRepo) CreatePayment(ctx context.Context, req model.CreatePayment
 			return nil, err
 		}
 
-		var apAccID, cashAccID int
-		tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '2100'`).Scan(&apAccID)
-		tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1100'`).Scan(&cashAccID)
+		var apAccID int
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '2100'`).Scan(&apAccID); err != nil {
+			return nil, err
+		}
 
-		_, _ = tx.Exec(ctx, `INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, 'AP payment')`, jeID, apAccID, req.Amount)
-		_, _ = tx.Exec(ctx, `INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'Cash paid')`, jeID, cashAccID, req.Amount)
+		_, err = tx.Exec(ctx, `INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, 'AP payment')`, jeID, apAccID, req.Amount)
+		if err != nil {
+			return nil, err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, $4)`, jeID, paymentAccountID, req.Amount, fmt.Sprintf("Paid via %s", paymentAccountName))
+		if err != nil {
+			return nil, err
+		}
 
 	} else if req.PaymentType == "receivable" {
 		// Update AR
@@ -582,12 +650,19 @@ func (r *FinanceRepo) CreatePayment(ctx context.Context, req model.CreatePayment
 			return nil, err
 		}
 
-		var cashAccID, arAccID int
-		tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1100'`).Scan(&cashAccID)
-		tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1200'`).Scan(&arAccID)
+		var arAccID int
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1200'`).Scan(&arAccID); err != nil {
+			return nil, err
+		}
 
-		_, _ = tx.Exec(ctx, `INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, 'Cash received')`, jeID, cashAccID, req.Amount)
-		_, _ = tx.Exec(ctx, `INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'AR payment')`, jeID, arAccID, req.Amount)
+		_, err = tx.Exec(ctx, `INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, $4)`, jeID, paymentAccountID, req.Amount, fmt.Sprintf("Received via %s", paymentAccountName))
+		if err != nil {
+			return nil, err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'AR payment')`, jeID, arAccID, req.Amount)
+		if err != nil {
+			return nil, err
+		}
 
 	} else {
 		return nil, fmt.Errorf("invalid payment type: must be 'payable' or 'receivable'")
@@ -595,9 +670,9 @@ func (r *FinanceRepo) CreatePayment(ctx context.Context, req model.CreatePayment
 
 	var pmtID int
 	err = tx.QueryRow(ctx,
-		`INSERT INTO payments (payment_number, payment_type, reference_id, amount, payment_date, payment_method, notes, created_by)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-		paymentNumber, req.PaymentType, req.ReferenceID, req.Amount, req.PaymentDate, req.PaymentMethod, req.Notes, userID).Scan(&pmtID)
+		`INSERT INTO payments (payment_number, payment_type, reference_id, account_id, amount, payment_date, payment_method, notes, created_by)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+		paymentNumber, req.PaymentType, req.ReferenceID, paymentAccountID, req.Amount, req.PaymentDate, req.PaymentMethod, req.Notes, userID).Scan(&pmtID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create payment: %w", err)
 	}

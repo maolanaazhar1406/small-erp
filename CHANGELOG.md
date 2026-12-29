@@ -4,6 +4,16 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
 
 ## Unreleased
 
+### 2026-12-29 — COA bank konvensional untuk pembayaran
+
+- **Added**
+  - Migration `000005_add_bank_accounts.up.sql` & `.down.sql`: menambahkan akun COA `1110 Bank BCA`, `1120 Bank Mandiri`, `1130 Bank BRI`, `1140 Bank BNI`, dan `1150 Bank BSI` (Asset di bawah `1000 Assets`), serta kolom `account_id` pada tabel `payments`.
+  - Unit test `finance_repo_test.go` untuk validasi akun kas/bank pada pembayaran.
+- **Changed**
+  - `CreatePayment`, `ListPayments`, dan `FindPaymentByID` di `finance_repo.go` kini mendukung pemilihan `account_id` (kas atau bank) dan memposting jurnal pembayaran langsung ke akun kas/bank yang dipilih (otomatis masuk ke Neraca per bank), dengan fallback ke bank `11xx` untuk metode non-tunai atau `1100 Cash` untuk tunai.
+- **Validation**
+  - `go test ./... -count=1` dan `go build ./cmd/server` lulus.
+
 ### 2026-12-29 — Pajak pembelian & penjualan dinamis masuk Neraca
 
 - **Added**
