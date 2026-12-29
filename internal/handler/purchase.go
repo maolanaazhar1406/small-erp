@@ -24,7 +24,8 @@ func NewPurchaseOrderHandler(db *pgxpool.Pool) *PurchaseOrderHandler {
 func (h *PurchaseOrderHandler) List(w http.ResponseWriter, r *http.Request) {
 	page, perPage := model.GetPaginationParams(r)
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	orders, total, err := h.repo.List(r.Context(), page, perPage, q)
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	orders, total, err := h.repo.List(r.Context(), page, perPage, q, status)
 	if err != nil {
 		model.RespondError(w, http.StatusInternalServerError, "Failed to list purchase orders")
 		return

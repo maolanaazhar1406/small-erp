@@ -15,6 +15,7 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
   - `CreateGoodsReceipt` memposting Debit `1300` Inventory (`subtotal`), Debit `1400` Input Tax (`tax_amount`), dan Credit `2100` AP (`total_amount`).
   - `SalesRepo.UpdateStatus(..., "delivered")` memposting Debit `1200` AR (`total_amount`), Credit `4100` Sales Revenue (`subtotal`), dan Credit `2200` Output Tax (`tax_amount`). Kedua akun pajak otomatis masuk ke `BalanceSheetReport`.
 - **Fixed**
+  - `GET /api/v1/purchase-orders` kini mendukung filter opsional `?status=` untuk menyaring PO sesuai status workflow.
   - `SalesRepo.Update` kini melewati validasi ulang stok dan penulisan ulang `sales_order_items` bila `warehouse_id` serta item tidak berubah (misalnya saat hanya menambahkan/mengubah pajak).
 - **Validation**
   - `go test ./... -count=1`, kompilasi `-tags=integration ./internal/repository`, dan `go build ./cmd/server` lulus.

@@ -87,11 +87,12 @@ func (r *PurchaseRepo) generatePONumber(ctx context.Context) (string, error) {
 	return fmt.Sprintf("PO-%s-%04d", time.Now().Format("20060102"), count), nil
 }
 
-func (r *PurchaseRepo) List(ctx context.Context, page, perPage int, q string) ([]model.PurchaseOrder, int, error) {
+func (r *PurchaseRepo) List(ctx context.Context, page, perPage int, q, status string) ([]model.PurchaseOrder, int, error) {
 	var total int
 	err := r.db.QueryRow(ctx,
 		`SELECT COUNT(*) FROM purchase_orders po JOIN suppliers s ON po.supplier_id = s.id
-		 WHERE ($1 = '' OR po.po_number ILIKE '%' || $1 || '%' OR s.name ILIKE '%' || $1 || '%')`, q).Scan(&total)
+		 WHERE ($1 = '' OR po.po_number ILIKE '%' || $1 || '%' OR s.name ILIKE '%' || $1 || '%')
+		   AND ($2 = '' OR po.status = $2)`, q, status).Scan(&total)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -105,7 +106,8 @@ func (r *PurchaseRepo) List(ctx context.Context, page, perPage int, q string) ([
 		 JOIN suppliers s ON po.supplier_id = s.id
 		 LEFT JOIN tax_rates t ON po.tax_id = t.id
 		 WHERE ($1 = '' OR po.po_number ILIKE '%' || $1 || '%' OR s.name ILIKE '%' || $1 || '%')
-		 ORDER BY po.id DESC LIMIT $2 OFFSET $3`, q, perPage, offset)
+		   AND ($2 = '' OR po.status = $2)
+		 ORDER BY po.id DESC LIMIT $3 OFFSET $4`, q, status, perPage, offset)
 	if err != nil {
 		return nil, 0, err
 	}
