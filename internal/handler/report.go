@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -56,7 +57,11 @@ func (h *ReportHandler) PurchaseReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *ReportHandler) InventoryReport(w http.ResponseWriter, r *http.Request) {
-	report, summary, err := h.repo.InventoryReport(r.Context())
+	warehouseID := 0
+	if wid := r.URL.Query().Get("warehouse_id"); wid != "" {
+		warehouseID, _ = strconv.Atoi(wid)
+	}
+	report, summary, err := h.repo.InventoryReport(r.Context(), warehouseID)
 	if err != nil {
 		model.RespondError(w, http.StatusInternalServerError, "Failed to generate inventory report")
 		return
@@ -69,7 +74,11 @@ func (h *ReportHandler) InventoryReport(w http.ResponseWriter, r *http.Request) 
 
 func (h *ReportHandler) StockMovementReport(w http.ResponseWriter, r *http.Request) {
 	startDate, endDate := getDateRange(r)
-	report, err := h.repo.StockMovementReport(r.Context(), startDate, endDate)
+	warehouseID := 0
+	if wid := r.URL.Query().Get("warehouse_id"); wid != "" {
+		warehouseID, _ = strconv.Atoi(wid)
+	}
+	report, err := h.repo.StockMovementReport(r.Context(), startDate, endDate, warehouseID)
 	if err != nil {
 		model.RespondError(w, http.StatusInternalServerError, "Failed to generate stock movement report")
 		return

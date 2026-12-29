@@ -150,4 +150,3 @@ type OpeningBalanceSummary struct {
 	LineCount   int     `json:"line_count"`
 	IsBalanced  bool    `json:"is_balanced"`
 }
-

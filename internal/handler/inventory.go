@@ -1,10 +1,9 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
-
-	"encoding/json"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/user/small-erp/internal/middleware"
@@ -22,7 +21,11 @@ func NewInventoryHandler(db *pgxpool.Pool) *InventoryHandler {
 
 func (h *InventoryHandler) List(w http.ResponseWriter, r *http.Request) {
 	page, perPage := model.GetPaginationParams(r)
-	inventory, total, err := h.repo.List(r.Context(), page, perPage)
+	warehouseID := 0
+	if wid := r.URL.Query().Get("warehouse_id"); wid != "" {
+		warehouseID, _ = strconv.Atoi(wid)
+	}
+	inventory, total, err := h.repo.List(r.Context(), page, perPage, warehouseID)
 	if err != nil {
 		model.RespondError(w, http.StatusInternalServerError, "Failed to list inventory")
 		return
@@ -36,7 +39,11 @@ func (h *InventoryHandler) Movements(w http.ResponseWriter, r *http.Request) {
 	if pid := r.URL.Query().Get("product_id"); pid != "" {
 		productID, _ = strconv.Atoi(pid)
 	}
-	movements, total, err := h.repo.ListMovements(r.Context(), page, perPage, productID)
+	warehouseID := 0
+	if wid := r.URL.Query().Get("warehouse_id"); wid != "" {
+		warehouseID, _ = strconv.Atoi(wid)
+	}
+	movements, total, err := h.repo.ListMovements(r.Context(), page, perPage, productID, warehouseID)
 	if err != nil {
 		model.RespondError(w, http.StatusInternalServerError, "Failed to list stock movements")
 		return
@@ -51,8 +58,18 @@ func (h *InventoryHandler) Adjustment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var errs []model.FieldError
+	if req.WarehouseID == 0 {
+		errs = append(errs, model.FieldError{Field: "warehouse_id", Message: "is required"})
+	}
 	if req.ProductID == 0 {
-		model.RespondValidationError(w, "Validation failed", []model.FieldError{{Field: "product_id", Message: "is required"}})
+		errs = append(errs, model.FieldError{Field: "product_id", Message: "is required"})
+	}
+	if req.Quantity == 0 {
+		errs = append(errs, model.FieldError{Field: "quantity", Message: "cannot be zero"})
+	}
+	if len(errs) > 0 {
+		model.RespondValidationError(w, "Validation failed", errs)
 		return
 	}
 

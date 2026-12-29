@@ -24,7 +24,11 @@ func NewSalesOrderHandler(db *pgxpool.Pool) *SalesOrderHandler {
 func (h *SalesOrderHandler) List(w http.ResponseWriter, r *http.Request) {
 	page, perPage := model.GetPaginationParams(r)
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	orders, total, err := h.repo.List(r.Context(), page, perPage, q)
+	warehouseID := 0
+	if wid := r.URL.Query().Get("warehouse_id"); wid != "" {
+		warehouseID, _ = strconv.Atoi(wid)
+	}
+	orders, total, err := h.repo.List(r.Context(), page, perPage, q, warehouseID)
 	if err != nil {
 		model.RespondError(w, http.StatusInternalServerError, "Failed to list sales orders")
 		return
@@ -42,6 +46,9 @@ func (h *SalesOrderHandler) Create(w http.ResponseWriter, r *http.Request) {
 	var errors []model.FieldError
 	if req.CustomerID == 0 {
 		errors = append(errors, model.FieldError{Field: "customer_id", Message: "is required"})
+	}
+	if req.WarehouseID == 0 {
+		errors = append(errors, model.FieldError{Field: "warehouse_id", Message: "is required"})
 	}
 	if req.OrderDate == "" {
 		errors = append(errors, model.FieldError{Field: "order_date", Message: "is required"})

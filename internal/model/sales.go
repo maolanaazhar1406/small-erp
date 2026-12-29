@@ -3,18 +3,20 @@ package model
 import "time"
 
 type SalesOrder struct {
-	ID           int              `json:"id"`
-	SONumber     string           `json:"so_number"`
-	CustomerID   int              `json:"customer_id"`
-	CustomerName string           `json:"customer_name,omitempty"`
-	OrderDate    string           `json:"order_date"`
-	Status       string           `json:"status"`
-	TotalAmount  float64          `json:"total_amount"`
-	Notes        string           `json:"notes"`
-	CreatedBy    int              `json:"created_by"`
-	CreatedAt    time.Time        `json:"created_at"`
-	UpdatedAt    time.Time        `json:"updated_at"`
-	Items        []SalesOrderItem `json:"items,omitempty"`
+	ID            int              `json:"id"`
+	SONumber      string           `json:"so_number"`
+	CustomerID    int              `json:"customer_id"`
+	CustomerName  string           `json:"customer_name,omitempty"`
+	WarehouseID   int              `json:"warehouse_id"`
+	WarehouseName string           `json:"warehouse_name,omitempty"`
+	OrderDate     string           `json:"order_date"`
+	Status        string           `json:"status"`
+	TotalAmount   float64          `json:"total_amount"`
+	Notes         string           `json:"notes"`
+	CreatedBy     int              `json:"created_by"`
+	CreatedAt     time.Time        `json:"created_at"`
+	UpdatedAt     time.Time        `json:"updated_at"`
+	Items         []SalesOrderItem `json:"items,omitempty"`
 }
 
 type SalesOrderItem struct {
@@ -28,10 +30,11 @@ type SalesOrderItem struct {
 }
 
 type CreateSalesOrderRequest struct {
-	CustomerID int                           `json:"customer_id"`
-	OrderDate  string                        `json:"order_date"`
-	Notes      string                        `json:"notes"`
-	Items      []CreateSalesOrderItemRequest `json:"items"`
+	CustomerID  int                           `json:"customer_id"`
+	WarehouseID int                           `json:"warehouse_id"`
+	OrderDate   string                        `json:"order_date"`
+	Notes       string                        `json:"notes"`
+	Items       []CreateSalesOrderItemRequest `json:"items"`
 }
 
 type CreateSalesOrderItemRequest struct {
@@ -41,8 +44,9 @@ type CreateSalesOrderItemRequest struct {
 }
 
 type UpdateSalesOrderRequest struct {
-	CustomerID int                           `json:"customer_id,omitempty"`
-	OrderDate  string                        `json:"order_date,omitempty"`
-	Notes      string                        `json:"notes,omitempty"`
-	Items      []CreateSalesOrderItemRequest `json:"items,omitempty"`
+	CustomerID  int                           `json:"customer_id,omitempty"`
+	WarehouseID int                           `json:"warehouse_id,omitempty"`
+	OrderDate   string                        `json:"order_date,omitempty"`
+	Notes       string                        `json:"notes,omitempty"`
+	Items       []CreateSalesOrderItemRequest `json:"items,omitempty"`
 }

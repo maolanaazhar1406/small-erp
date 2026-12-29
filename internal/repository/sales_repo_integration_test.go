@@ -55,14 +55,22 @@ func newSalesStockTestDB(t *testing.T) *pgxpool.Pool {
 			code TEXT NOT NULL,
 			name TEXT NOT NULL
 		)`,
+		`CREATE TABLE warehouses (
+			id SERIAL PRIMARY KEY,
+			code TEXT NOT NULL UNIQUE,
+			name TEXT NOT NULL
+		)`,
 		`CREATE TABLE inventory (
 			id SERIAL PRIMARY KEY,
-			product_id INTEGER NOT NULL UNIQUE REFERENCES products(id),
+			product_id INTEGER NOT NULL REFERENCES products(id),
+			warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
 			quantity NUMERIC(15, 2) NOT NULL,
-			last_updated TIMESTAMPTZ NOT NULL DEFAULT NOW()
+			last_updated TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			UNIQUE (product_id, warehouse_id)
 		)`,
 		`CREATE TABLE sales_orders (
 			id SERIAL PRIMARY KEY,
+			warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
 			status TEXT NOT NULL
 		)`,
 		`CREATE TABLE sales_order_items (
@@ -85,11 +93,14 @@ func TestValidateAndLockSalesOrderStockReservesActiveOrders(t *testing.T) {
 	if _, err := db.Exec(ctx, `INSERT INTO products (id, code, name) VALUES (1, 'P1', 'Test product')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, `INSERT INTO inventory (product_id, quantity) VALUES (1, 10)`); err != nil {
+	if _, err := db.Exec(ctx, `INSERT INTO warehouses (id, code, name) VALUES (1, 'WH-1', 'Main'), (2, 'WH-2', 'Branch')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO inventory (product_id, warehouse_id, quantity) VALUES (1, 1, 10), (1, 2, 3)`); err != nil {
 		t.Fatal(err)
 	}
 	for _, status := range []string{"draft", "cancelled"} {
-		if _, err := db.Exec(ctx, `INSERT INTO sales_orders (status) VALUES ($1)`, status); err != nil {
+		if _, err := db.Exec(ctx, `INSERT INTO sales_orders (warehouse_id, status) VALUES (1, $1)`, status); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -101,7 +112,7 @@ func TestValidateAndLockSalesOrderStockReservesActiveOrders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = validateAndLockSalesOrderStock(ctx, tx, []model.CreateSalesOrderItemRequest{
+	err = validateAndLockSalesOrderStock(ctx, tx, 1, []model.CreateSalesOrderItemRequest{
 		{ProductID: 1, Quantity: 5},
 	}, 0)
 	if err == nil {
@@ -114,18 +125,27 @@ func TestValidateAndLockSalesOrderStockReservesActiveOrders(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	if err := validateAndLockSalesOrderStock(ctx, tx, []model.CreateSalesOrderItemRequest{
+	if err := validateAndLockSalesOrderStock(ctx, tx, 1, []model.CreateSalesOrderItemRequest{
 		{ProductID: 1, Quantity: 4},
 	}, 0); err != nil {
 		t.Fatalf("expected order within available stock to be accepted: %v", err)
 	}
 
-	inventory, _, err := NewInventoryRepo(db).List(ctx, 1, 10)
+	inventory, _, err := NewInventoryRepo(db).List(ctx, 1, 10, 1)
 	if err != nil {
 		t.Fatalf("list inventory availability: %v", err)
 	}
 	if len(inventory) != 1 || inventory[0].Available != 4 {
 		t.Fatalf("available inventory = %+v, want 4 units after active reservation", inventory)
+	}
+
+	// Branch warehouse stock is isolated from Main warehouse reservations
+	branchInv, _, err := NewInventoryRepo(db).List(ctx, 1, 10, 2)
+	if err != nil {
+		t.Fatalf("list branch inventory: %v", err)
+	}
+	if len(branchInv) != 1 || branchInv[0].Available != 3 {
+		t.Fatalf("branch available inventory = %+v, want 3 units", branchInv)
 	}
 }
 
@@ -135,7 +155,10 @@ func TestConcurrentSalesOrdersCannotReserveTheSameStockTwice(t *testing.T) {
 	if _, err := db.Exec(ctx, `INSERT INTO products (id, code, name) VALUES (1, 'P1', 'Test product')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, `INSERT INTO inventory (product_id, quantity) VALUES (1, 10)`); err != nil {
+	if _, err := db.Exec(ctx, `INSERT INTO warehouses (id, code, name) VALUES (1, 'WH-1', 'Main')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO inventory (product_id, warehouse_id, quantity) VALUES (1, 1, 10)`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -153,13 +176,13 @@ func TestConcurrentSalesOrdersCannotReserveTheSameStockTwice(t *testing.T) {
 			}
 			<-start
 			items := []model.CreateSalesOrderItemRequest{{ProductID: 1, Quantity: 6}}
-			if err := validateAndLockSalesOrderStock(ctx, tx, items, 0); err != nil {
+			if err := validateAndLockSalesOrderStock(ctx, tx, 1, items, 0); err != nil {
 				_ = tx.Rollback(ctx)
 				results <- err
 				return
 			}
 			var orderID int
-			if err := tx.QueryRow(ctx, `INSERT INTO sales_orders (status) VALUES ('draft') RETURNING id`).Scan(&orderID); err != nil {
+			if err := tx.QueryRow(ctx, `INSERT INTO sales_orders (warehouse_id, status) VALUES (1, 'draft') RETURNING id`).Scan(&orderID); err != nil {
 				_ = tx.Rollback(ctx)
 				results <- err
 				return
@@ -198,7 +221,10 @@ func TestDeductInventoryIsAtomicAgainstConcurrentDeliveries(t *testing.T) {
 	if _, err := db.Exec(ctx, `INSERT INTO products (id, code, name) VALUES (1, 'P1', 'Test product')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, `INSERT INTO inventory (product_id, quantity) VALUES (1, 5)`); err != nil {
+	if _, err := db.Exec(ctx, `INSERT INTO warehouses (id, code, name) VALUES (1, 'WH-1', 'Main')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO inventory (product_id, warehouse_id, quantity) VALUES (1, 1, 5)`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -215,7 +241,7 @@ func TestDeductInventoryIsAtomicAgainstConcurrentDeliveries(t *testing.T) {
 				return
 			}
 			<-start
-			err = deductInventory(ctx, tx, 1, 4)
+			err = deductInventory(ctx, tx, 1, 1, 4)
 			if err != nil {
 				_ = tx.Rollback(ctx)
 				results <- err
@@ -242,7 +268,7 @@ func TestDeductInventoryIsAtomicAgainstConcurrentDeliveries(t *testing.T) {
 	}
 
 	var quantity float64
-	if err := db.QueryRow(ctx, `SELECT quantity FROM inventory WHERE product_id = 1`).Scan(&quantity); err != nil {
+	if err := db.QueryRow(ctx, `SELECT quantity FROM inventory WHERE warehouse_id = 1 AND product_id = 1`).Scan(&quantity); err != nil {
 		t.Fatal(err)
 	}
 	if quantity != 1 {

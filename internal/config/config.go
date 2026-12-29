@@ -7,15 +7,15 @@ import (
 )
 
 type Config struct {
-	AppPort       string
-	AppEnv        string
-	DBHost        string
-	DBPort        string
-	DBUser        string
-	DBPassword    string
-	DBName        string
-	DBSSLMode     string
-	JWTSecret     string
+	AppPort        string
+	AppEnv         string
+	DBHost         string
+	DBPort         string
+	DBUser         string
+	DBPassword     string
+	DBName         string
+	DBSSLMode      string
+	JWTSecret      string
 	JWTExpiryHours int
 }
 

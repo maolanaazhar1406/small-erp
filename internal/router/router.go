@@ -115,6 +115,14 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 			r.Post("/goods-receipts", middleware.RequirePermission("purchases:create", grHandler.Create))
 			r.Get("/goods-receipts/{id}", middleware.RequirePermission("purchases:read", grHandler.GetByID))
 
+			// Warehouse management
+			warehouseHandler := handler.NewWarehouseHandler(db)
+			r.Get("/warehouses", middleware.RequirePermission("inventory:read", warehouseHandler.List))
+			r.Post("/warehouses", middleware.RequirePermission("inventory:create", warehouseHandler.Create))
+			r.Get("/warehouses/{id}", middleware.RequirePermission("inventory:read", warehouseHandler.GetByID))
+			r.Put("/warehouses/{id}", middleware.RequirePermission("inventory:update", warehouseHandler.Update))
+			r.Delete("/warehouses/{id}", middleware.RequirePermission("inventory:delete", warehouseHandler.Delete))
+
 			// Inventory management
 			inventoryHandler := handler.NewInventoryHandler(db)
 			r.Get("/inventory", middleware.RequirePermission("inventory:read", inventoryHandler.List))

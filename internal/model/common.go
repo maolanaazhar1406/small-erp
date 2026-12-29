@@ -8,10 +8,10 @@ import (
 
 // APIResponse is the standard response format for all API endpoints.
 type APIResponse struct {
-	Success bool        `json:"success"`
-	Message string      `json:"message"`
-	Data    interface{} `json:"data,omitempty"`
-	Meta    *Meta       `json:"meta,omitempty"`
+	Success bool         `json:"success"`
+	Message string       `json:"message"`
+	Data    interface{}  `json:"data,omitempty"`
+	Meta    *Meta        `json:"meta,omitempty"`
 	Errors  []FieldError `json:"errors,omitempty"`
 }
 

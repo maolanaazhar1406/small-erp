@@ -50,29 +50,34 @@ func validateSalesOrderStock(items []model.CreateSalesOrderItemRequest, availabl
 	return nil
 }
 
-func deductInventory(ctx context.Context, tx pgx.Tx, productID int, quantity float64) error {
+func deductInventory(ctx context.Context, tx pgx.Tx, warehouseID, productID int, quantity float64) error {
 	if quantity <= 0 {
 		return fmt.Errorf("quantity for product %d must be greater than zero", productID)
 	}
 	var remaining float64
 	err := tx.QueryRow(ctx,
 		`UPDATE inventory SET quantity = quantity - $1, last_updated = NOW()
-		 WHERE product_id = $2 AND quantity >= $1
+		 WHERE warehouse_id = $2 AND product_id = $3 AND quantity >= $1
 		 RETURNING quantity`,
-		quantity, productID).Scan(&remaining)
+		quantity, warehouseID, productID).Scan(&remaining)
 	if errors.Is(err, pgx.ErrNoRows) {
 		var currentQty float64
 		if stockErr := tx.QueryRow(ctx,
-			`SELECT quantity FROM inventory WHERE product_id = $1`, productID).Scan(&currentQty); stockErr != nil {
-			return fmt.Errorf("product %d not found in inventory", productID)
+			`SELECT quantity FROM inventory WHERE warehouse_id = $1 AND product_id = $2`,
+			warehouseID, productID).Scan(&currentQty); stockErr != nil {
+			return fmt.Errorf("product %d not found in warehouse %d inventory", productID, warehouseID)
 		}
-		return fmt.Errorf("insufficient stock for product %d: available %.2f, required %.2f",
-			productID, currentQty, quantity)
+		return fmt.Errorf("insufficient stock for product %d in warehouse %d: available %.2f, required %.2f",
+			productID, warehouseID, currentQty, quantity)
 	}
 	return err
 }
 
-func validateAndLockSalesOrderStock(ctx context.Context, tx pgx.Tx, items []model.CreateSalesOrderItemRequest, excludeOrderID int) error {
+func validateAndLockSalesOrderStock(ctx context.Context, tx pgx.Tx, warehouseID int, items []model.CreateSalesOrderItemRequest, excludeOrderID int) error {
+	if warehouseID <= 0 {
+		return fmt.Errorf("warehouse is required")
+	}
+
 	productIDs := make(map[int]struct{})
 	for _, item := range items {
 		productIDs[item.ProductID] = struct{}{}
@@ -90,7 +95,8 @@ func validateAndLockSalesOrderStock(ctx context.Context, tx pgx.Tx, items []mode
 		}
 		var onHand, reserved float64
 		err := tx.QueryRow(ctx,
-			`SELECT quantity FROM inventory WHERE product_id = $1 FOR UPDATE`, productID).Scan(&onHand)
+			`SELECT quantity FROM inventory WHERE warehouse_id = $1 AND product_id = $2 FOR UPDATE`,
+			warehouseID, productID).Scan(&onHand)
 		if errors.Is(err, pgx.ErrNoRows) {
 			availableByProduct[productID] = 0
 			continue
@@ -104,9 +110,10 @@ func validateAndLockSalesOrderStock(ctx context.Context, tx pgx.Tx, items []mode
 			 FROM sales_order_items soi
 			 JOIN sales_orders so ON so.id = soi.so_id
 			 WHERE soi.product_id = $1
+			   AND so.warehouse_id = $2
 			   AND so.status IN ('draft', 'confirmed')
-			   AND so.id <> $2`,
-			productID, excludeOrderID).Scan(&reserved)
+			   AND so.id <> $3`,
+			productID, warehouseID, excludeOrderID).Scan(&reserved)
 		if err != nil {
 			return fmt.Errorf("failed to check reserved stock for product %d: %w", productID, err)
 		}
@@ -120,22 +127,27 @@ func validateAndLockSalesOrderStock(ctx context.Context, tx pgx.Tx, items []mode
 	return validateSalesOrderStock(items, availableByProduct)
 }
 
-func (r *SalesRepo) List(ctx context.Context, page, perPage int, q string) ([]model.SalesOrder, int, error) {
+func (r *SalesRepo) List(ctx context.Context, page, perPage int, q string, warehouseID int) ([]model.SalesOrder, int, error) {
 	var total int
 	err := r.db.QueryRow(ctx,
-		`SELECT COUNT(*) FROM sales_orders so JOIN customers c ON so.customer_id = c.id
-		 WHERE ($1 = '' OR so.so_number ILIKE '%' || $1 || '%' OR c.name ILIKE '%' || $1 || '%')`, q).Scan(&total)
+		`SELECT COUNT(*) FROM sales_orders so
+		 JOIN customers c ON so.customer_id = c.id
+		 WHERE ($1 = '' OR so.so_number ILIKE '%' || $1 || '%' OR c.name ILIKE '%' || $1 || '%')
+		   AND ($2 = 0 OR so.warehouse_id = $2)`, q, warehouseID).Scan(&total)
 	if err != nil {
 		return nil, 0, err
 	}
 
 	offset := (page - 1) * perPage
 	rows, err := r.db.Query(ctx,
-		`SELECT so.id, so.so_number, so.customer_id, c.name, so.order_date, so.status,
+		`SELECT so.id, so.so_number, so.customer_id, c.name, so.warehouse_id, w.name, so.order_date, so.status,
 		        so.total_amount, so.notes, so.created_by, so.created_at, so.updated_at
-		 FROM sales_orders so JOIN customers c ON so.customer_id = c.id
+		 FROM sales_orders so
+		 JOIN customers c ON so.customer_id = c.id
+		 JOIN warehouses w ON so.warehouse_id = w.id
 		 WHERE ($1 = '' OR so.so_number ILIKE '%' || $1 || '%' OR c.name ILIKE '%' || $1 || '%')
-		 ORDER BY so.id DESC LIMIT $2 OFFSET $3`, q, perPage, offset)
+		   AND ($2 = 0 OR so.warehouse_id = $2)
+		 ORDER BY so.id DESC LIMIT $3 OFFSET $4`, q, warehouseID, perPage, offset)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -145,8 +157,8 @@ func (r *SalesRepo) List(ctx context.Context, page, perPage int, q string) ([]mo
 	for rows.Next() {
 		var o model.SalesOrder
 		var orderDate time.Time
-		if err := rows.Scan(&o.ID, &o.SONumber, &o.CustomerID, &o.CustomerName, &orderDate,
-			&o.Status, &o.TotalAmount, &o.Notes, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt); err != nil {
+		if err := rows.Scan(&o.ID, &o.SONumber, &o.CustomerID, &o.CustomerName, &o.WarehouseID, &o.WarehouseName,
+			&orderDate, &o.Status, &o.TotalAmount, &o.Notes, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt); err != nil {
 			return nil, 0, err
 		}
 		o.OrderDate = orderDate.Format("2006-01-02")
@@ -159,12 +171,14 @@ func (r *SalesRepo) FindByID(ctx context.Context, id int) (*model.SalesOrder, er
 	o := &model.SalesOrder{}
 	var orderDate time.Time
 	err := r.db.QueryRow(ctx,
-		`SELECT so.id, so.so_number, so.customer_id, c.name, so.order_date, so.status,
+		`SELECT so.id, so.so_number, so.customer_id, c.name, so.warehouse_id, w.name, so.order_date, so.status,
 		        so.total_amount, so.notes, so.created_by, so.created_at, so.updated_at
-		 FROM sales_orders so JOIN customers c ON so.customer_id = c.id
+		 FROM sales_orders so
+		 JOIN customers c ON so.customer_id = c.id
+		 JOIN warehouses w ON so.warehouse_id = w.id
 		 WHERE so.id = $1`, id).Scan(
-		&o.ID, &o.SONumber, &o.CustomerID, &o.CustomerName, &orderDate,
-		&o.Status, &o.TotalAmount, &o.Notes, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt)
+		&o.ID, &o.SONumber, &o.CustomerID, &o.CustomerName, &o.WarehouseID, &o.WarehouseName,
+		&orderDate, &o.Status, &o.TotalAmount, &o.Notes, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -191,13 +205,22 @@ func (r *SalesRepo) FindByID(ctx context.Context, id int) (*model.SalesOrder, er
 }
 
 func (r *SalesRepo) Create(ctx context.Context, req model.CreateSalesOrderRequest, userID int) (*model.SalesOrder, error) {
+	if req.WarehouseID <= 0 {
+		return nil, fmt.Errorf("warehouse is required")
+	}
+
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
 
-	if err := validateAndLockSalesOrderStock(ctx, tx, req.Items, 0); err != nil {
+	var whExists int
+	if err = tx.QueryRow(ctx, `SELECT 1 FROM warehouses WHERE id = $1`, req.WarehouseID).Scan(&whExists); err != nil {
+		return nil, fmt.Errorf("warehouse not found")
+	}
+
+	if err := validateAndLockSalesOrderStock(ctx, tx, req.WarehouseID, req.Items, 0); err != nil {
 		return nil, err
 	}
 
@@ -208,14 +231,17 @@ func (r *SalesRepo) Create(ctx context.Context, req model.CreateSalesOrderReques
 
 	var totalAmount float64
 	for _, item := range req.Items {
+		if item.UnitPrice < 0 {
+			return nil, fmt.Errorf("unit price for product %d cannot be negative", item.ProductID)
+		}
 		totalAmount += item.Quantity * item.UnitPrice
 	}
 
 	var soID int
 	err = tx.QueryRow(ctx,
-		`INSERT INTO sales_orders (so_number, customer_id, order_date, status, total_amount, notes, created_by)
-		 VALUES ($1, $2, $3, 'draft', $4, $5, $6) RETURNING id`,
-		soNumber, req.CustomerID, req.OrderDate, totalAmount, req.Notes, userID).Scan(&soID)
+		`INSERT INTO sales_orders (so_number, customer_id, warehouse_id, order_date, status, total_amount, notes, created_by)
+		 VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7) RETURNING id`,
+		soNumber, req.CustomerID, req.WarehouseID, req.OrderDate, totalAmount, req.Notes, userID).Scan(&soID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create SO: %w", err)
 	}
@@ -244,7 +270,8 @@ func (r *SalesRepo) Update(ctx context.Context, id int, req model.UpdateSalesOrd
 	defer tx.Rollback(ctx)
 
 	var status string
-	err = tx.QueryRow(ctx, `SELECT status FROM sales_orders WHERE id = $1 FOR UPDATE`, id).Scan(&status)
+	var currentWarehouseID int
+	err = tx.QueryRow(ctx, `SELECT status, warehouse_id FROM sales_orders WHERE id = $1 FOR UPDATE`, id).Scan(&status, &currentWarehouseID)
 	if err != nil {
 		return nil, err
 	}
@@ -252,19 +279,60 @@ func (r *SalesRepo) Update(ctx context.Context, id int, req model.UpdateSalesOrd
 		return nil, fmt.Errorf("can only update sales orders in draft status")
 	}
 
+	effectiveWarehouseID := currentWarehouseID
+	if req.WarehouseID > 0 {
+		var whExists int
+		if err = tx.QueryRow(ctx, `SELECT 1 FROM warehouses WHERE id = $1`, req.WarehouseID).Scan(&whExists); err != nil {
+			return nil, fmt.Errorf("warehouse not found")
+		}
+		effectiveWarehouseID = req.WarehouseID
+	}
+
 	if len(req.Items) > 0 {
-		if err := validateAndLockSalesOrderStock(ctx, tx, req.Items, id); err != nil {
+		for _, item := range req.Items {
+			if item.UnitPrice < 0 {
+				return nil, fmt.Errorf("unit price for product %d cannot be negative", item.ProductID)
+			}
+		}
+		if err := validateAndLockSalesOrderStock(ctx, tx, effectiveWarehouseID, req.Items, id); err != nil {
 			return nil, err
+		}
+	} else if req.WarehouseID > 0 && req.WarehouseID != currentWarehouseID {
+		// Re-validate existing items against the newly selected warehouse
+		rows, err := tx.Query(ctx,
+			`SELECT product_id, quantity, unit_price FROM sales_order_items WHERE so_id = $1`, id)
+		if err != nil {
+			return nil, err
+		}
+		var existing []model.CreateSalesOrderItemRequest
+		for rows.Next() {
+			var it model.CreateSalesOrderItemRequest
+			if err := rows.Scan(&it.ProductID, &it.Quantity, &it.UnitPrice); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			existing = append(existing, it)
+		}
+		rows.Close()
+		if len(existing) > 0 {
+			if err := validateAndLockSalesOrderStock(ctx, tx, effectiveWarehouseID, existing, id); err != nil {
+				return nil, err
+			}
 		}
 	}
 
-	if req.CustomerID != 0 || req.OrderDate != "" || req.Notes != "" {
+	if req.CustomerID != 0 || req.WarehouseID > 0 || req.OrderDate != "" || req.Notes != "" {
 		query := `UPDATE sales_orders SET updated_at = NOW()`
 		args := []interface{}{}
 		argIdx := 1
 		if req.CustomerID != 0 {
 			query += fmt.Sprintf(", customer_id = $%d", argIdx)
 			args = append(args, req.CustomerID)
+			argIdx++
+		}
+		if req.WarehouseID > 0 {
+			query += fmt.Sprintf(", warehouse_id = $%d", argIdx)
+			args = append(args, req.WarehouseID)
 			argIdx++
 		}
 		if req.OrderDate != "" {
@@ -323,7 +391,8 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 	defer tx.Rollback(ctx)
 
 	var currentStatus string
-	err = tx.QueryRow(ctx, `SELECT status FROM sales_orders WHERE id = $1 FOR UPDATE`, id).Scan(&currentStatus)
+	var warehouseID int
+	err = tx.QueryRow(ctx, `SELECT status, warehouse_id FROM sales_orders WHERE id = $1 FOR UPDATE`, id).Scan(&currentStatus, &warehouseID)
 	if err != nil {
 		return err
 	}
@@ -349,12 +418,36 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 		return fmt.Errorf("invalid status transition from '%s' to '%s'", currentStatus, status)
 	}
 
-	// If delivering, deduct inventory and create AR
-	if status == "delivered" {
-		// Get SO items
+	// Re-check stock when confirming a draft order in case stock dropped via adjustment
+	if status == "confirmed" {
 		rows, err := tx.Query(ctx,
-			`SELECT soi.product_id, soi.quantity, p.cost FROM sales_order_items soi
-			 JOIN products p ON soi.product_id = p.id WHERE soi.so_id = $1
+			`SELECT product_id, quantity, unit_price FROM sales_order_items WHERE so_id = $1`, id)
+		if err != nil {
+			return err
+		}
+		var items []model.CreateSalesOrderItemRequest
+		for rows.Next() {
+			var it model.CreateSalesOrderItemRequest
+			if err := rows.Scan(&it.ProductID, &it.Quantity, &it.UnitPrice); err != nil {
+				rows.Close()
+				return err
+			}
+			items = append(items, it)
+		}
+		rows.Close()
+		if err := validateAndLockSalesOrderStock(ctx, tx, warehouseID, items, id); err != nil {
+			return err
+		}
+	}
+
+	// If delivering, aggregate quantities per product in sorted order, deduct from warehouse, and create AR
+	if status == "delivered" {
+		rows, err := tx.Query(ctx,
+			`SELECT soi.product_id, SUM(soi.quantity), p.cost
+			 FROM sales_order_items soi
+			 JOIN products p ON soi.product_id = p.id
+			 WHERE soi.so_id = $1
+			 GROUP BY soi.product_id, p.cost
 			 ORDER BY soi.product_id`, id)
 		if err != nil {
 			return err
@@ -378,16 +471,14 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 
 		var totalCOGS float64
 		for _, item := range items {
-			// Deduct only when enough stock remains; the condition is checked atomically.
-			if err = deductInventory(ctx, tx, item.ProductID, item.Quantity); err != nil {
+			if err = deductInventory(ctx, tx, warehouseID, item.ProductID, item.Quantity); err != nil {
 				return err
 			}
 
-			// Record stock movement
 			_, err = tx.Exec(ctx,
-				`INSERT INTO stock_movements (product_id, movement_type, quantity, reference_type, reference_id, notes, created_by)
-				 VALUES ($1, 'out', $2, 'sales_order', $3, 'Goods issued for sales', $4)`,
-				item.ProductID, item.Quantity, id, userID)
+				`INSERT INTO stock_movements (product_id, warehouse_id, movement_type, quantity, reference_type, reference_id, notes, created_by)
+				 VALUES ($1, $2, 'out', $3, 'sales_order', $4, 'Goods issued for sales', $5)`,
+				item.ProductID, warehouseID, item.Quantity, id, userID)
 			if err != nil {
 				return err
 			}
@@ -395,16 +486,17 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 			totalCOGS += item.Quantity * item.Cost
 		}
 
-		// Get SO details for AR
 		var totalAmount float64
 		var customerID int
 		var orderDate time.Time
-		err = tx.QueryRow(ctx, `SELECT customer_id, total_amount, order_date FROM sales_orders WHERE id = $1`, id).Scan(&customerID, &totalAmount, &orderDate)
+		var soNumber string
+		err = tx.QueryRow(ctx,
+			`SELECT customer_id, total_amount, order_date, so_number FROM sales_orders WHERE id = $1`, id).
+			Scan(&customerID, &totalAmount, &orderDate, &soNumber)
 		if err != nil {
 			return err
 		}
 
-		// Create AR
 		_, err = tx.Exec(ctx,
 			`INSERT INTO accounts_receivable (customer_id, so_id, amount, status, due_date)
 			 VALUES ($1, $2, $3, 'unpaid', $4)`,
@@ -412,10 +504,6 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 		if err != nil {
 			return fmt.Errorf("failed to create AR: %w", err)
 		}
-
-		// Create journal entry
-		soNumber := ""
-		tx.QueryRow(ctx, `SELECT so_number FROM sales_orders WHERE id = $1`, id).Scan(&soNumber)
 
 		var jeID int
 		jeNumber := fmt.Sprintf("JE-SO-%04d", id)
@@ -427,38 +515,40 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 			return err
 		}
 
-		// Debit AR (1200), Credit Sales Revenue (4100)
 		var arAccID, revenueAccID, cogsAccID, invAccID int
-		tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1200'`).Scan(&arAccID)
-		tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '4100'`).Scan(&revenueAccID)
-		tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '5100'`).Scan(&cogsAccID)
-		tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1300'`).Scan(&invAccID)
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1200'`).Scan(&arAccID); err != nil {
+			return err
+		}
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '4100'`).Scan(&revenueAccID); err != nil {
+			return err
+		}
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '5100'`).Scan(&cogsAccID); err != nil {
+			return err
+		}
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1300'`).Scan(&invAccID); err != nil {
+			return err
+		}
 
-		_, err = tx.Exec(ctx,
+		if _, err = tx.Exec(ctx,
 			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, 'Accounts receivable')`,
-			jeID, arAccID, totalAmount)
-		if err != nil {
+			jeID, arAccID, totalAmount); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx,
+		if _, err = tx.Exec(ctx,
 			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'Sales revenue')`,
-			jeID, revenueAccID, totalAmount)
-		if err != nil {
+			jeID, revenueAccID, totalAmount); err != nil {
 			return err
 		}
 
-		// COGS entry: Debit COGS, Credit Inventory
 		if totalCOGS > 0 {
-			_, err = tx.Exec(ctx,
+			if _, err = tx.Exec(ctx,
 				`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, 'Cost of goods sold')`,
-				jeID, cogsAccID, totalCOGS)
-			if err != nil {
+				jeID, cogsAccID, totalCOGS); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx,
+			if _, err = tx.Exec(ctx,
 				`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'Inventory reduction')`,
-				jeID, invAccID, totalCOGS)
-			if err != nil {
+				jeID, invAccID, totalCOGS); err != nil {
 				return err
 			}
 		}

@@ -4,6 +4,23 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
 
 ## Unreleased
 
+### 2026-12-29 — Dukungan multi-gudang dan perbaikan validasi kuantiti
+
+- **Added**
+  - Migration `000003_add_warehouses.up.sql` & `.down.sql`: tabel `warehouses`, seed `WH-MAIN` (Gudang Utama), permission `inventory:update`/`inventory:delete`, kolom `warehouse_id` di `inventory` (`UNIQUE(product_id, warehouse_id)`), `stock_movements`, `goods_receipts` (`UNIQUE(po_id)`), dan `sales_orders`.
+  - CRUD endpoint `/api/v1/warehouses` (`warehouse_repo.go`, `handler/warehouse.go`, `router.go`).
+  - Filter `?warehouse_id=` pada list `inventory`, `inventory/movements`, `goods-receipts`, `sales-orders`, serta laporan `reports/inventory` dan `reports/stock-movements`.
+  - Unit test `inventory_repo_test.go` dan `purchase_repo_test.go`.
+- **Fixed**
+  - Perhitungan `available_quantity` dan reservasi stok SO kini terisolasi per `warehouse_id`.
+  - `CreateGoodsReceipt` mengunci baris PO (`FOR UPDATE`), memvalidasi `po_item_id`, kecocokan `product_id`, duplikasi baris, serta `0 < quantity_received <= ordered`, lalu menghitung AP dan jurnal persediaan dari nilai barang yang benar-benar diterima.
+  - `PurchaseRepo.UpdateStatus` menolak perubahan langsung ke `received` tanpa Goods Receipt.
+  - `CreateAdjustment` menolak `quantity == 0`, melakukan upsert baris `inventory` per `(product_id, warehouse_id)`, menerima `notes` maupun `reason`, dan mencegah pengurangan stok di bawah qty tereservasi.
+  - `SalesRepo.Update` memvalidasi ulang item terhadap gudang baru bila `warehouse_id` berubah; `SalesRepo.UpdateStatus` mengecek ulang stok saat `draft -> confirmed` dan menggabungkan duplikat `product_id` saat `confirmed -> delivered`.
+- **Validation**
+  - `go test ./... -count=1`, kompilasi `-tags=integration ./internal/repository`, dan `go build ./cmd/server` lulus.
+  - Migration SQL `up`/`down` dan tes integrasi PostgreSQL belum dieksekusi karena belum ada instance PostgreSQL uji yang dijalankan di sesi ini.
+
 ### 2026-12-28 — Validasi stok penjualan
 
 - **Fixed**

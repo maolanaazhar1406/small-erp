@@ -119,7 +119,11 @@ func NewGoodsReceiptHandler(db *pgxpool.Pool) *GoodsReceiptHandler {
 func (h *GoodsReceiptHandler) List(w http.ResponseWriter, r *http.Request) {
 	page, perPage := model.GetPaginationParams(r)
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	receipts, total, err := h.repo.ListGoodsReceipts(r.Context(), page, perPage, q)
+	warehouseID := 0
+	if wid := r.URL.Query().Get("warehouse_id"); wid != "" {
+		warehouseID, _ = strconv.Atoi(wid)
+	}
+	receipts, total, err := h.repo.ListGoodsReceipts(r.Context(), page, perPage, q, warehouseID)
 	if err != nil {
 		model.RespondError(w, http.StatusInternalServerError, "Failed to list goods receipts")
 		return
@@ -137,6 +141,9 @@ func (h *GoodsReceiptHandler) Create(w http.ResponseWriter, r *http.Request) {
 	var errors []model.FieldError
 	if req.POID == 0 {
 		errors = append(errors, model.FieldError{Field: "po_id", Message: "is required"})
+	}
+	if req.WarehouseID == 0 {
+		errors = append(errors, model.FieldError{Field: "warehouse_id", Message: "is required"})
 	}
 	if req.ReceiptDate == "" {
 		errors = append(errors, model.FieldError{Field: "receipt_date", Message: "is required"})

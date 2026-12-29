@@ -32,12 +32,15 @@ type PurchaseReportRow struct {
 }
 
 type InventoryReportRow struct {
-	ProductCode  string  `json:"product_code"`
-	ProductName  string  `json:"product_name"`
-	CategoryName string  `json:"category_name"`
-	Quantity     float64 `json:"quantity"`
-	Cost         float64 `json:"cost"`
-	TotalValue   float64 `json:"total_value"`
+	ProductCode   string  `json:"product_code"`
+	ProductName   string  `json:"product_name"`
+	CategoryName  string  `json:"category_name"`
+	WarehouseID   int     `json:"warehouse_id"`
+	WarehouseName string  `json:"warehouse_name"`
+	Quantity      float64 `json:"quantity"`
+	Available     float64 `json:"available_quantity"`
+	Cost          float64 `json:"cost"`
+	TotalValue    float64 `json:"total_value"`
 }
 
 type AccountBalanceRow struct {
@@ -115,13 +118,24 @@ func (r *ReportRepo) PurchaseReport(ctx context.Context, startDate, endDate stri
 	return report, summary, nil
 }
 
-func (r *ReportRepo) InventoryReport(ctx context.Context) ([]InventoryReportRow, map[string]interface{}, error) {
+func (r *ReportRepo) InventoryReport(ctx context.Context, warehouseID int) ([]InventoryReportRow, map[string]interface{}, error) {
 	rows, err := r.db.Query(ctx,
-		`SELECT p.code, p.name, COALESCE(pc.name, 'Uncategorized'), i.quantity, p.cost, i.quantity * p.cost
+		`SELECT p.code, p.name, COALESCE(pc.name, 'Uncategorized'), i.warehouse_id, w.name, i.quantity,
+		        GREATEST(i.quantity - COALESCE((
+		            SELECT SUM(soi.quantity)
+		            FROM sales_order_items soi
+		            JOIN sales_orders so ON so.id = soi.so_id
+		            WHERE soi.product_id = i.product_id
+		              AND so.warehouse_id = i.warehouse_id
+		              AND so.status IN ('draft', 'confirmed')
+		        ), 0), 0) AS available_quantity,
+		        p.cost, i.quantity * p.cost
 		 FROM inventory i
 		 JOIN products p ON i.product_id = p.id
+		 JOIN warehouses w ON i.warehouse_id = w.id
 		 LEFT JOIN product_categories pc ON p.category_id = pc.id
-		 ORDER BY p.name`)
+		 WHERE ($1 = 0 OR i.warehouse_id = $1)
+		 ORDER BY w.name, p.name`, warehouseID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -132,7 +146,7 @@ func (r *ReportRepo) InventoryReport(ctx context.Context) ([]InventoryReportRow,
 	var totalItems int
 	for rows.Next() {
 		var row InventoryReportRow
-		if err := rows.Scan(&row.ProductCode, &row.ProductName, &row.CategoryName, &row.Quantity, &row.Cost, &row.TotalValue); err != nil {
+		if err := rows.Scan(&row.ProductCode, &row.ProductName, &row.CategoryName, &row.WarehouseID, &row.WarehouseName, &row.Quantity, &row.Available, &row.Cost, &row.TotalValue); err != nil {
 			return nil, nil, err
 		}
 		totalValue += row.TotalValue
@@ -147,13 +161,16 @@ func (r *ReportRepo) InventoryReport(ctx context.Context) ([]InventoryReportRow,
 	return report, summary, nil
 }
 
-func (r *ReportRepo) StockMovementReport(ctx context.Context, startDate, endDate string) (interface{}, error) {
+func (r *ReportRepo) StockMovementReport(ctx context.Context, startDate, endDate string, warehouseID int) (interface{}, error) {
 	rows, err := r.db.Query(ctx,
-		`SELECT p.code, p.name, sm.movement_type, sm.quantity, COALESCE(sm.reference_type, ''),
+		`SELECT p.code, p.name, w.name, sm.movement_type, sm.quantity, COALESCE(sm.reference_type, ''),
 		        COALESCE(sm.notes, ''), sm.created_at::text
-		 FROM stock_movements sm JOIN products p ON sm.product_id = p.id
+		 FROM stock_movements sm
+		 JOIN products p ON sm.product_id = p.id
+		 JOIN warehouses w ON sm.warehouse_id = w.id
 		 WHERE sm.created_at BETWEEN $1::timestamp AND ($2::timestamp + interval '1 day')
-		 ORDER BY sm.created_at DESC`, startDate, endDate)
+		   AND ($3 = 0 OR sm.warehouse_id = $3)
+		 ORDER BY sm.created_at DESC`, startDate, endDate, warehouseID)
 	if err != nil {
 		return nil, err
 	}
@@ -161,14 +178,15 @@ func (r *ReportRepo) StockMovementReport(ctx context.Context, startDate, endDate
 
 	var movements []map[string]interface{}
 	for rows.Next() {
-		var code, name, mType, notes, refType, createdAt string
+		var code, name, warehouseName, mType, notes, refType, createdAt string
 		var qty float64
-		if err := rows.Scan(&code, &name, &mType, &qty, &refType, &notes, &createdAt); err != nil {
+		if err := rows.Scan(&code, &name, &warehouseName, &mType, &qty, &refType, &notes, &createdAt); err != nil {
 			return nil, err
 		}
 		movements = append(movements, map[string]interface{}{
 			"product_code":   code,
 			"product_name":   name,
+			"warehouse_name": warehouseName,
 			"movement_type":  mType,
 			"quantity":       qty,
 			"reference_type": refType,
