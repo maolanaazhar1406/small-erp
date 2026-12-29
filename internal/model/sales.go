@@ -9,6 +9,11 @@ type SalesOrder struct {
 	CustomerName  string           `json:"customer_name,omitempty"`
 	WarehouseID   int              `json:"warehouse_id"`
 	WarehouseName string           `json:"warehouse_name,omitempty"`
+	TaxID         *int             `json:"tax_id,omitempty"`
+	TaxName       string           `json:"tax_name,omitempty"`
+	TaxRate       float64          `json:"tax_rate"`
+	Subtotal      float64          `json:"subtotal"`
+	TaxAmount     float64          `json:"tax_amount"`
 	OrderDate     string           `json:"order_date"`
 	Status        string           `json:"status"`
 	TotalAmount   float64          `json:"total_amount"`
@@ -32,6 +37,7 @@ type SalesOrderItem struct {
 type CreateSalesOrderRequest struct {
 	CustomerID  int                           `json:"customer_id"`
 	WarehouseID int                           `json:"warehouse_id"`
+	TaxID       *int                          `json:"tax_id,omitempty"`
 	OrderDate   string                        `json:"order_date"`
 	Notes       string                        `json:"notes"`
 	Items       []CreateSalesOrderItemRequest `json:"items"`
@@ -46,6 +52,7 @@ type CreateSalesOrderItemRequest struct {
 type UpdateSalesOrderRequest struct {
 	CustomerID  int                           `json:"customer_id,omitempty"`
 	WarehouseID int                           `json:"warehouse_id,omitempty"`
+	TaxID       *int                          `json:"tax_id,omitempty"`
 	OrderDate   string                        `json:"order_date,omitempty"`
 	Notes       string                        `json:"notes,omitempty"`
 	Items       []CreateSalesOrderItemRequest `json:"items,omitempty"`

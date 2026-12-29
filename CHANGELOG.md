@@ -4,6 +4,19 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
 
 ## Unreleased
 
+### 2026-12-29 — Pajak pembelian & penjualan dinamis masuk Neraca
+
+- **Added**
+  - Migration `000004_add_taxes.up.sql` & `.down.sql`: menambahkan akun COA `1400 Input Tax (PPN Masukan)` (Asset) dan `2200 Output Tax (PPN Keluaran)` (Liability), permission `finance:delete`, tabel `tax_rates` dengan `effective_from`/`effective_to`/`is_default`, serta kolom `tax_id`, `tax_rate`, `subtotal`, `tax_amount` di `purchase_orders`, `sales_orders`, dan `goods_receipts`.
+  - CRUD `/api/v1/taxes` (`tax_repo.go`, `handler/tax.go`, `router.go`).
+  - Unit test `tax_repo_test.go` untuk pembulatan pajak dan validasi tarif pajak.
+- **Changed**
+  - `PurchaseRepo` dan `SalesRepo` menghitung `subtotal`, `tax_amount`, dan `total_amount` berdasarkan tarif pajak yang dipilih atau tarif default aktif sesuai `order_date`.
+  - `CreateGoodsReceipt` memposting Debit `1300` Inventory (`subtotal`), Debit `1400` Input Tax (`tax_amount`), dan Credit `2100` AP (`total_amount`).
+  - `SalesRepo.UpdateStatus(..., "delivered")` memposting Debit `1200` AR (`total_amount`), Credit `4100` Sales Revenue (`subtotal`), dan Credit `2200` Output Tax (`tax_amount`). Kedua akun pajak otomatis masuk ke `BalanceSheetReport`.
+- **Validation**
+  - `go test ./... -count=1`, kompilasi `-tags=integration ./internal/repository`, dan `go build ./cmd/server` lulus.
+
 ### 2026-12-29 — Dukungan multi-gudang dan perbaikan validasi kuantiti
 
 - **Added**

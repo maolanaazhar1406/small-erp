@@ -98,9 +98,12 @@ func (r *PurchaseRepo) List(ctx context.Context, page, perPage int, q string) ([
 
 	offset := (page - 1) * perPage
 	rows, err := r.db.Query(ctx,
-		`SELECT po.id, po.po_number, po.supplier_id, s.name, po.order_date, po.status,
+		`SELECT po.id, po.po_number, po.supplier_id, s.name, po.tax_id, COALESCE(t.name, ''),
+		        po.tax_rate, po.subtotal, po.tax_amount, po.order_date, po.status,
 		        po.total_amount, po.notes, po.created_by, po.created_at, po.updated_at
-		 FROM purchase_orders po JOIN suppliers s ON po.supplier_id = s.id
+		 FROM purchase_orders po
+		 JOIN suppliers s ON po.supplier_id = s.id
+		 LEFT JOIN tax_rates t ON po.tax_id = t.id
 		 WHERE ($1 = '' OR po.po_number ILIKE '%' || $1 || '%' OR s.name ILIKE '%' || $1 || '%')
 		 ORDER BY po.id DESC LIMIT $2 OFFSET $3`, q, perPage, offset)
 	if err != nil {
@@ -112,8 +115,9 @@ func (r *PurchaseRepo) List(ctx context.Context, page, perPage int, q string) ([
 	for rows.Next() {
 		var o model.PurchaseOrder
 		var orderDate time.Time
-		if err := rows.Scan(&o.ID, &o.PONumber, &o.SupplierID, &o.SupplierName, &orderDate,
-			&o.Status, &o.TotalAmount, &o.Notes, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt); err != nil {
+		if err := rows.Scan(&o.ID, &o.PONumber, &o.SupplierID, &o.SupplierName,
+			&o.TaxID, &o.TaxName, &o.TaxRate, &o.Subtotal, &o.TaxAmount,
+			&orderDate, &o.Status, &o.TotalAmount, &o.Notes, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt); err != nil {
 			return nil, 0, err
 		}
 		o.OrderDate = orderDate.Format("2006-01-02")
@@ -126,12 +130,16 @@ func (r *PurchaseRepo) FindByID(ctx context.Context, id int) (*model.PurchaseOrd
 	o := &model.PurchaseOrder{}
 	var orderDate time.Time
 	err := r.db.QueryRow(ctx,
-		`SELECT po.id, po.po_number, po.supplier_id, s.name, po.order_date, po.status,
+		`SELECT po.id, po.po_number, po.supplier_id, s.name, po.tax_id, COALESCE(t.name, ''),
+		        po.tax_rate, po.subtotal, po.tax_amount, po.order_date, po.status,
 		        po.total_amount, po.notes, po.created_by, po.created_at, po.updated_at
-		 FROM purchase_orders po JOIN suppliers s ON po.supplier_id = s.id
+		 FROM purchase_orders po
+		 JOIN suppliers s ON po.supplier_id = s.id
+		 LEFT JOIN tax_rates t ON po.tax_id = t.id
 		 WHERE po.id = $1`, id).Scan(
-		&o.ID, &o.PONumber, &o.SupplierID, &o.SupplierName, &orderDate,
-		&o.Status, &o.TotalAmount, &o.Notes, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt)
+		&o.ID, &o.PONumber, &o.SupplierID, &o.SupplierName,
+		&o.TaxID, &o.TaxName, &o.TaxRate, &o.Subtotal, &o.TaxAmount,
+		&orderDate, &o.Status, &o.TotalAmount, &o.Notes, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -168,21 +176,28 @@ func (r *PurchaseRepo) Create(ctx context.Context, req model.CreatePurchaseOrder
 	}
 	defer tx.Rollback(ctx)
 
+	resolvedTaxID, taxRate, err := resolveTaxForOrder(ctx, tx, req.TaxID, req.OrderDate, "purchase")
+	if err != nil {
+		return nil, err
+	}
+
 	poNumber, err := r.generatePONumber(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	var totalAmount float64
+	var subtotal float64
 	for _, item := range req.Items {
-		totalAmount += item.Quantity * item.UnitPrice
+		subtotal += item.Quantity * item.UnitPrice
 	}
+	subtotal = roundMoney(subtotal)
+	taxAmount, totalAmount := calculateTaxTotals(subtotal, taxRate)
 
 	var poID int
 	err = tx.QueryRow(ctx,
-		`INSERT INTO purchase_orders (po_number, supplier_id, order_date, status, total_amount, notes, created_by)
-		 VALUES ($1, $2, $3, 'draft', $4, $5, $6) RETURNING id`,
-		poNumber, req.SupplierID, req.OrderDate, totalAmount, req.Notes, userID).Scan(&poID)
+		`INSERT INTO purchase_orders (po_number, supplier_id, tax_id, tax_rate, subtotal, tax_amount, order_date, status, total_amount, notes, created_by)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, 'draft', $8, $9, $10) RETURNING id`,
+		poNumber, req.SupplierID, resolvedTaxID, taxRate, subtotal, taxAmount, req.OrderDate, totalAmount, req.Notes, userID).Scan(&poID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create PO: %w", err)
 	}
@@ -191,7 +206,7 @@ func (r *PurchaseRepo) Create(ctx context.Context, req model.CreatePurchaseOrder
 		_, err = tx.Exec(ctx,
 			`INSERT INTO purchase_order_items (po_id, product_id, quantity, unit_price, total_price)
 			 VALUES ($1, $2, $3, $4, $5)`,
-			poID, item.ProductID, item.Quantity, item.UnitPrice, item.Quantity*item.UnitPrice)
+			poID, item.ProductID, item.Quantity, item.UnitPrice, roundMoney(item.Quantity*item.UnitPrice))
 		if err != nil {
 			return nil, fmt.Errorf("failed to create PO item: %w", err)
 		}
@@ -217,7 +232,13 @@ func (r *PurchaseRepo) Update(ctx context.Context, id int, req model.UpdatePurch
 	defer tx.Rollback(ctx)
 
 	var status string
-	err = tx.QueryRow(ctx, `SELECT status FROM purchase_orders WHERE id = $1 FOR UPDATE`, id).Scan(&status)
+	var currentOrderDate time.Time
+	var currentTaxID *int
+	var currentTaxRate float64
+	var currentSubtotal float64
+	err = tx.QueryRow(ctx,
+		`SELECT status, order_date, tax_id, tax_rate, subtotal FROM purchase_orders WHERE id = $1 FOR UPDATE`, id).
+		Scan(&status, &currentOrderDate, &currentTaxID, &currentTaxRate, &currentSubtotal)
 	if err != nil {
 		return nil, err
 	}
@@ -225,10 +246,24 @@ func (r *PurchaseRepo) Update(ctx context.Context, id int, req model.UpdatePurch
 		return nil, fmt.Errorf("can only update purchase orders in draft status")
 	}
 
-	if req.SupplierID != 0 || req.OrderDate != "" || req.Notes != "" {
-		query := `UPDATE purchase_orders SET updated_at = NOW()`
-		args := []interface{}{}
-		argIdx := 1
+	effectiveOrderDate := currentOrderDate.Format("2006-01-02")
+	if req.OrderDate != "" {
+		effectiveOrderDate = req.OrderDate
+	}
+
+	resolvedTaxID := currentTaxID
+	taxRate := currentTaxRate
+	if req.TaxID != nil {
+		resolvedTaxID, taxRate, err = resolveTaxForOrder(ctx, tx, req.TaxID, effectiveOrderDate, "purchase")
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if req.SupplierID != 0 || req.OrderDate != "" || req.Notes != "" || req.TaxID != nil {
+		query := `UPDATE purchase_orders SET updated_at = NOW(), tax_id = $1, tax_rate = $2`
+		args := []interface{}{resolvedTaxID, taxRate}
+		argIdx := 3
 		if req.SupplierID != 0 {
 			query += fmt.Sprintf(", supplier_id = $%d", argIdx)
 			args = append(args, req.SupplierID)
@@ -252,16 +287,17 @@ func (r *PurchaseRepo) Update(ctx context.Context, id int, req model.UpdatePurch
 		}
 	}
 
+	subtotal := currentSubtotal
 	if len(req.Items) > 0 {
 		_, err = tx.Exec(ctx, `DELETE FROM purchase_order_items WHERE po_id = $1`, id)
 		if err != nil {
 			return nil, err
 		}
 
-		var totalAmount float64
+		subtotal = 0
 		for _, item := range req.Items {
-			total := item.Quantity * item.UnitPrice
-			totalAmount += total
+			total := roundMoney(item.Quantity * item.UnitPrice)
+			subtotal += total
 			_, err = tx.Exec(ctx,
 				`INSERT INTO purchase_order_items (po_id, product_id, quantity, unit_price, total_price) VALUES ($1, $2, $3, $4, $5)`,
 				id, item.ProductID, item.Quantity, item.UnitPrice, total)
@@ -269,11 +305,15 @@ func (r *PurchaseRepo) Update(ctx context.Context, id int, req model.UpdatePurch
 				return nil, err
 			}
 		}
+		subtotal = roundMoney(subtotal)
+	}
 
-		_, err = tx.Exec(ctx, `UPDATE purchase_orders SET total_amount = $1, updated_at = NOW() WHERE id = $2`, totalAmount, id)
-		if err != nil {
-			return nil, err
-		}
+	taxAmount, totalAmount := calculateTaxTotals(subtotal, taxRate)
+	_, err = tx.Exec(ctx,
+		`UPDATE purchase_orders SET subtotal = $1, tax_amount = $2, total_amount = $3, updated_at = NOW() WHERE id = $4`,
+		subtotal, taxAmount, totalAmount, id)
+	if err != nil {
+		return nil, err
 	}
 
 	if err = tx.Commit(ctx); err != nil {
@@ -342,7 +382,8 @@ func (r *PurchaseRepo) ListGoodsReceipts(ctx context.Context, page, perPage int,
 
 	offset := (page - 1) * perPage
 	rows, err := r.db.Query(ctx,
-		`SELECT gr.id, gr.gr_number, gr.po_id, po.po_number, gr.warehouse_id, w.name, gr.receipt_date, gr.notes, gr.created_by, gr.created_at
+		`SELECT gr.id, gr.gr_number, gr.po_id, po.po_number, gr.warehouse_id, w.name, gr.receipt_date,
+		        gr.subtotal, gr.tax_amount, gr.total_amount, gr.notes, gr.created_by, gr.created_at
 		 FROM goods_receipts gr
 		 JOIN purchase_orders po ON gr.po_id = po.id
 		 JOIN warehouses w ON gr.warehouse_id = w.id
@@ -359,7 +400,7 @@ func (r *PurchaseRepo) ListGoodsReceipts(ctx context.Context, page, perPage int,
 		var gr model.GoodsReceipt
 		var receiptDate time.Time
 		if err := rows.Scan(&gr.ID, &gr.GRNumber, &gr.POID, &gr.PONumber, &gr.WarehouseID, &gr.WarehouseName,
-			&receiptDate, &gr.Notes, &gr.CreatedBy, &gr.CreatedAt); err != nil {
+			&receiptDate, &gr.Subtotal, &gr.TaxAmount, &gr.TotalAmount, &gr.Notes, &gr.CreatedBy, &gr.CreatedAt); err != nil {
 			return nil, 0, err
 		}
 		gr.ReceiptDate = receiptDate.Format("2006-01-02")
@@ -372,13 +413,14 @@ func (r *PurchaseRepo) FindGoodsReceiptByID(ctx context.Context, id int) (*model
 	gr := &model.GoodsReceipt{}
 	var receiptDate time.Time
 	err := r.db.QueryRow(ctx,
-		`SELECT gr.id, gr.gr_number, gr.po_id, po.po_number, gr.warehouse_id, w.name, gr.receipt_date, gr.notes, gr.created_by, gr.created_at
+		`SELECT gr.id, gr.gr_number, gr.po_id, po.po_number, gr.warehouse_id, w.name, gr.receipt_date,
+		        gr.subtotal, gr.tax_amount, gr.total_amount, gr.notes, gr.created_by, gr.created_at
 		 FROM goods_receipts gr
 		 JOIN purchase_orders po ON gr.po_id = po.id
 		 JOIN warehouses w ON gr.warehouse_id = w.id
 		 WHERE gr.id = $1`, id).Scan(
 		&gr.ID, &gr.GRNumber, &gr.POID, &gr.PONumber, &gr.WarehouseID, &gr.WarehouseName,
-		&receiptDate, &gr.Notes, &gr.CreatedBy, &gr.CreatedAt)
+		&receiptDate, &gr.Subtotal, &gr.TaxAmount, &gr.TotalAmount, &gr.Notes, &gr.CreatedBy, &gr.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -414,17 +456,17 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 	}
 	defer tx.Rollback(ctx)
 
-	// Verify destination warehouse exists
 	var whExists int
 	if err = tx.QueryRow(ctx, `SELECT 1 FROM warehouses WHERE id = $1`, req.WarehouseID).Scan(&whExists); err != nil {
 		return nil, fmt.Errorf("warehouse not found")
 	}
 
-	// Lock PO row to prevent concurrent duplicate goods receipts
 	var poStatus string
 	var supplierID int
+	var poTaxRate float64
 	err = tx.QueryRow(ctx,
-		`SELECT status, supplier_id FROM purchase_orders WHERE id = $1 FOR UPDATE`, req.POID).Scan(&poStatus, &supplierID)
+		`SELECT status, supplier_id, tax_rate FROM purchase_orders WHERE id = $1 FOR UPDATE`, req.POID).
+		Scan(&poStatus, &supplierID, &poTaxRate)
 	if err != nil {
 		return nil, fmt.Errorf("purchase order not found: %w", err)
 	}
@@ -432,7 +474,6 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 		return nil, fmt.Errorf("purchase order must be in 'confirmed' status to receive goods, current: '%s'", poStatus)
 	}
 
-	// Check if already received
 	var existingGR int
 	err = tx.QueryRow(ctx, `SELECT COUNT(*) FROM goods_receipts WHERE po_id = $1`, req.POID).Scan(&existingGR)
 	if err != nil {
@@ -442,7 +483,6 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 		return nil, fmt.Errorf("goods receipt already exists for this purchase order")
 	}
 
-	// Load PO items and validate all received quantities strictly against ordered items
 	rows, err := tx.Query(ctx,
 		`SELECT id, product_id, quantity, unit_price FROM purchase_order_items WHERE po_id = $1`, req.POID)
 	if err != nil {
@@ -460,10 +500,12 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 	}
 	rows.Close()
 
-	totalReceivedAmount, err := validateGoodsReceiptItems(req.Items, poItems)
+	receivedSubtotal, err := validateGoodsReceiptItems(req.Items, poItems)
 	if err != nil {
 		return nil, err
 	}
+	receivedSubtotal = roundMoney(receivedSubtotal)
+	receivedTax, receivedTotal := calculateTaxTotals(receivedSubtotal, poTaxRate)
 
 	grNumber, err := r.generateGRNumber(ctx)
 	if err != nil {
@@ -472,9 +514,9 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 
 	var grID int
 	err = tx.QueryRow(ctx,
-		`INSERT INTO goods_receipts (gr_number, po_id, warehouse_id, receipt_date, notes, created_by)
-		 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-		grNumber, req.POID, req.WarehouseID, req.ReceiptDate, req.Notes, userID).Scan(&grID)
+		`INSERT INTO goods_receipts (gr_number, po_id, warehouse_id, receipt_date, subtotal, tax_amount, total_amount, notes, created_by)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+		grNumber, req.POID, req.WarehouseID, req.ReceiptDate, receivedSubtotal, receivedTax, receivedTotal, req.Notes, userID).Scan(&grID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create goods receipt: %w", err)
 	}
@@ -488,7 +530,6 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 			return nil, fmt.Errorf("failed to create GR item: %w", err)
 		}
 
-		// Update inventory strictly in the destination warehouse
 		_, err = tx.Exec(ctx,
 			`INSERT INTO inventory (product_id, warehouse_id, quantity, last_updated)
 			 VALUES ($1, $2, $3, NOW())
@@ -499,7 +540,6 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 			return nil, fmt.Errorf("failed to update inventory: %w", err)
 		}
 
-		// Auto-update product cost from PO unit_price (latest purchase price)
 		poItem := poItems[item.POItemID]
 		_, err = tx.Exec(ctx,
 			`UPDATE products SET cost = $1, updated_at = NOW() WHERE id = $2`,
@@ -508,7 +548,6 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 			return nil, fmt.Errorf("failed to update product cost: %w", err)
 		}
 
-		// Record stock movement in the destination warehouse
 		_, err = tx.Exec(ctx,
 			`INSERT INTO stock_movements (product_id, warehouse_id, movement_type, quantity, reference_type, reference_id, notes, created_by)
 			 VALUES ($1, $2, 'in', $3, 'goods_receipt', $4, $5, $6)`,
@@ -518,22 +557,21 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 		}
 	}
 
-	// Update PO status to received
 	_, err = tx.Exec(ctx, `UPDATE purchase_orders SET status = 'received', updated_at = NOW() WHERE id = $1`, req.POID)
 	if err != nil {
 		return nil, err
 	}
 
-	// Create Accounts Payable based on actual received goods value
+	// Create Accounts Payable for received goods + input tax
 	_, err = tx.Exec(ctx,
 		`INSERT INTO accounts_payable (supplier_id, po_id, amount, status, due_date)
 		 VALUES ($1, $2, $3, 'unpaid', $4)`,
-		supplierID, req.POID, totalReceivedAmount, req.ReceiptDate)
+		supplierID, req.POID, receivedTotal, req.ReceiptDate)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create AP: %w", err)
 	}
 
-	// Create journal entry: Debit Inventory, Credit AP
+	// Journal entry: Debit Inventory (1300) + Debit Input Tax (1400), Credit AP (2100)
 	var jeID int
 	jeNumber := fmt.Sprintf("JE-GR-%04d", grID)
 	err = tx.QueryRow(ctx,
@@ -544,31 +582,38 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 		return nil, fmt.Errorf("failed to create journal entry: %w", err)
 	}
 
-	// Debit Inventory (1300)
 	var inventoryAccID int
-	err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1300'`).Scan(&inventoryAccID)
-	if err != nil {
+	if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1300'`).Scan(&inventoryAccID); err != nil {
 		return nil, err
 	}
-	_, err = tx.Exec(ctx,
+	if _, err = tx.Exec(ctx,
 		`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description)
 		 VALUES ($1, $2, $3, 0, $4)`,
-		jeID, inventoryAccID, totalReceivedAmount, "Inventory received")
-	if err != nil {
+		jeID, inventoryAccID, receivedSubtotal, "Inventory received"); err != nil {
 		return nil, err
 	}
 
-	// Credit AP (2100)
+	if receivedTax > 0 {
+		var inputTaxAccID int
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1400'`).Scan(&inputTaxAccID); err != nil {
+			return nil, fmt.Errorf("input tax account (1400) not found: %w", err)
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description)
+			 VALUES ($1, $2, $3, 0, $4)`,
+			jeID, inputTaxAccID, receivedTax, "Input VAT (PPN Masukan)"); err != nil {
+			return nil, err
+		}
+	}
+
 	var apAccID int
-	err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '2100'`).Scan(&apAccID)
-	if err != nil {
+	if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '2100'`).Scan(&apAccID); err != nil {
 		return nil, err
 	}
-	_, err = tx.Exec(ctx,
+	if _, err = tx.Exec(ctx,
 		`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description)
 		 VALUES ($1, $2, 0, $3, $4)`,
-		jeID, apAccID, totalReceivedAmount, "Accounts payable recorded")
-	if err != nil {
+		jeID, apAccID, receivedTotal, "Accounts payable recorded"); err != nil {
 		return nil, err
 	}
 

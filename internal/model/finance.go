@@ -150,3 +150,41 @@ type OpeningBalanceSummary struct {
 	LineCount   int     `json:"line_count"`
 	IsBalanced  bool    `json:"is_balanced"`
 }
+
+// ---- Tax Rates ----
+
+type TaxRate struct {
+	ID            int       `json:"id"`
+	Code          string    `json:"code"`
+	Name          string    `json:"name"`
+	TaxType       string    `json:"tax_type"`
+	Rate          float64   `json:"rate"`
+	EffectiveFrom string    `json:"effective_from"`
+	EffectiveTo   string    `json:"effective_to,omitempty"`
+	IsDefault     bool      `json:"is_default"`
+	IsActive      bool      `json:"is_active"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+type CreateTaxRateRequest struct {
+	Code          string  `json:"code"`
+	Name          string  `json:"name"`
+	TaxType       string  `json:"tax_type"`
+	Rate          float64 `json:"rate"`
+	EffectiveFrom string  `json:"effective_from"`
+	EffectiveTo   string  `json:"effective_to"`
+	IsDefault     bool    `json:"is_default"`
+	IsActive      *bool   `json:"is_active,omitempty"`
+}
+
+type UpdateTaxRateRequest struct {
+	Code          string   `json:"code,omitempty"`
+	Name          string   `json:"name,omitempty"`
+	TaxType       string   `json:"tax_type,omitempty"`
+	Rate          *float64 `json:"rate,omitempty"`
+	EffectiveFrom string   `json:"effective_from,omitempty"`
+	EffectiveTo   *string  `json:"effective_to,omitempty"`
+	IsDefault     *bool    `json:"is_default,omitempty"`
+	IsActive      *bool    `json:"is_active,omitempty"`
+}

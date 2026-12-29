@@ -7,6 +7,11 @@ type PurchaseOrder struct {
 	PONumber     string              `json:"po_number"`
 	SupplierID   int                 `json:"supplier_id"`
 	SupplierName string              `json:"supplier_name,omitempty"`
+	TaxID        *int                `json:"tax_id,omitempty"`
+	TaxName      string              `json:"tax_name,omitempty"`
+	TaxRate      float64             `json:"tax_rate"`
+	Subtotal     float64             `json:"subtotal"`
+	TaxAmount    float64             `json:"tax_amount"`
 	OrderDate    string              `json:"order_date"`
 	Status       string              `json:"status"`
 	TotalAmount  float64             `json:"total_amount"`
@@ -29,6 +34,7 @@ type PurchaseOrderItem struct {
 
 type CreatePurchaseOrderRequest struct {
 	SupplierID int                              `json:"supplier_id"`
+	TaxID      *int                             `json:"tax_id,omitempty"`
 	OrderDate  string                           `json:"order_date"`
 	Notes      string                           `json:"notes"`
 	Items      []CreatePurchaseOrderItemRequest `json:"items"`
@@ -42,6 +48,7 @@ type CreatePurchaseOrderItemRequest struct {
 
 type UpdatePurchaseOrderRequest struct {
 	SupplierID int                              `json:"supplier_id,omitempty"`
+	TaxID      *int                             `json:"tax_id,omitempty"`
 	OrderDate  string                           `json:"order_date,omitempty"`
 	Notes      string                           `json:"notes,omitempty"`
 	Items      []CreatePurchaseOrderItemRequest `json:"items,omitempty"`
@@ -59,6 +66,9 @@ type GoodsReceipt struct {
 	WarehouseID   int                `json:"warehouse_id"`
 	WarehouseName string             `json:"warehouse_name,omitempty"`
 	ReceiptDate   string             `json:"receipt_date"`
+	Subtotal      float64            `json:"subtotal"`
+	TaxAmount     float64            `json:"tax_amount"`
+	TotalAmount   float64            `json:"total_amount"`
 	Notes         string             `json:"notes"`
 	CreatedBy     int                `json:"created_by"`
 	CreatedAt     time.Time          `json:"created_at"`

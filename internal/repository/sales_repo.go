@@ -140,11 +140,13 @@ func (r *SalesRepo) List(ctx context.Context, page, perPage int, q string, wareh
 
 	offset := (page - 1) * perPage
 	rows, err := r.db.Query(ctx,
-		`SELECT so.id, so.so_number, so.customer_id, c.name, so.warehouse_id, w.name, so.order_date, so.status,
-		        so.total_amount, so.notes, so.created_by, so.created_at, so.updated_at
+		`SELECT so.id, so.so_number, so.customer_id, c.name, so.warehouse_id, w.name,
+		        so.tax_id, COALESCE(t.name, ''), so.tax_rate, so.subtotal, so.tax_amount,
+		        so.order_date, so.status, so.total_amount, so.notes, so.created_by, so.created_at, so.updated_at
 		 FROM sales_orders so
 		 JOIN customers c ON so.customer_id = c.id
 		 JOIN warehouses w ON so.warehouse_id = w.id
+		 LEFT JOIN tax_rates t ON so.tax_id = t.id
 		 WHERE ($1 = '' OR so.so_number ILIKE '%' || $1 || '%' OR c.name ILIKE '%' || $1 || '%')
 		   AND ($2 = 0 OR so.warehouse_id = $2)
 		 ORDER BY so.id DESC LIMIT $3 OFFSET $4`, q, warehouseID, perPage, offset)
@@ -158,6 +160,7 @@ func (r *SalesRepo) List(ctx context.Context, page, perPage int, q string, wareh
 		var o model.SalesOrder
 		var orderDate time.Time
 		if err := rows.Scan(&o.ID, &o.SONumber, &o.CustomerID, &o.CustomerName, &o.WarehouseID, &o.WarehouseName,
+			&o.TaxID, &o.TaxName, &o.TaxRate, &o.Subtotal, &o.TaxAmount,
 			&orderDate, &o.Status, &o.TotalAmount, &o.Notes, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt); err != nil {
 			return nil, 0, err
 		}
@@ -171,13 +174,16 @@ func (r *SalesRepo) FindByID(ctx context.Context, id int) (*model.SalesOrder, er
 	o := &model.SalesOrder{}
 	var orderDate time.Time
 	err := r.db.QueryRow(ctx,
-		`SELECT so.id, so.so_number, so.customer_id, c.name, so.warehouse_id, w.name, so.order_date, so.status,
-		        so.total_amount, so.notes, so.created_by, so.created_at, so.updated_at
+		`SELECT so.id, so.so_number, so.customer_id, c.name, so.warehouse_id, w.name,
+		        so.tax_id, COALESCE(t.name, ''), so.tax_rate, so.subtotal, so.tax_amount,
+		        so.order_date, so.status, so.total_amount, so.notes, so.created_by, so.created_at, so.updated_at
 		 FROM sales_orders so
 		 JOIN customers c ON so.customer_id = c.id
 		 JOIN warehouses w ON so.warehouse_id = w.id
+		 LEFT JOIN tax_rates t ON so.tax_id = t.id
 		 WHERE so.id = $1`, id).Scan(
 		&o.ID, &o.SONumber, &o.CustomerID, &o.CustomerName, &o.WarehouseID, &o.WarehouseName,
+		&o.TaxID, &o.TaxName, &o.TaxRate, &o.Subtotal, &o.TaxAmount,
 		&orderDate, &o.Status, &o.TotalAmount, &o.Notes, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -224,24 +230,31 @@ func (r *SalesRepo) Create(ctx context.Context, req model.CreateSalesOrderReques
 		return nil, err
 	}
 
+	resolvedTaxID, taxRate, err := resolveTaxForOrder(ctx, tx, req.TaxID, req.OrderDate, "sales")
+	if err != nil {
+		return nil, err
+	}
+
 	soNumber, err := r.generateSONumber(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	var totalAmount float64
+	var subtotal float64
 	for _, item := range req.Items {
 		if item.UnitPrice < 0 {
 			return nil, fmt.Errorf("unit price for product %d cannot be negative", item.ProductID)
 		}
-		totalAmount += item.Quantity * item.UnitPrice
+		subtotal += item.Quantity * item.UnitPrice
 	}
+	subtotal = roundMoney(subtotal)
+	taxAmount, totalAmount := calculateTaxTotals(subtotal, taxRate)
 
 	var soID int
 	err = tx.QueryRow(ctx,
-		`INSERT INTO sales_orders (so_number, customer_id, warehouse_id, order_date, status, total_amount, notes, created_by)
-		 VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7) RETURNING id`,
-		soNumber, req.CustomerID, req.WarehouseID, req.OrderDate, totalAmount, req.Notes, userID).Scan(&soID)
+		`INSERT INTO sales_orders (so_number, customer_id, warehouse_id, tax_id, tax_rate, subtotal, tax_amount, order_date, status, total_amount, notes, created_by)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'draft', $9, $10, $11) RETURNING id`,
+		soNumber, req.CustomerID, req.WarehouseID, resolvedTaxID, taxRate, subtotal, taxAmount, req.OrderDate, totalAmount, req.Notes, userID).Scan(&soID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create SO: %w", err)
 	}
@@ -250,7 +263,7 @@ func (r *SalesRepo) Create(ctx context.Context, req model.CreateSalesOrderReques
 		_, err = tx.Exec(ctx,
 			`INSERT INTO sales_order_items (so_id, product_id, quantity, unit_price, total_price)
 			 VALUES ($1, $2, $3, $4, $5)`,
-			soID, item.ProductID, item.Quantity, item.UnitPrice, item.Quantity*item.UnitPrice)
+			soID, item.ProductID, item.Quantity, item.UnitPrice, roundMoney(item.Quantity*item.UnitPrice))
 		if err != nil {
 			return nil, fmt.Errorf("failed to create SO item: %w", err)
 		}
@@ -271,7 +284,13 @@ func (r *SalesRepo) Update(ctx context.Context, id int, req model.UpdateSalesOrd
 
 	var status string
 	var currentWarehouseID int
-	err = tx.QueryRow(ctx, `SELECT status, warehouse_id FROM sales_orders WHERE id = $1 FOR UPDATE`, id).Scan(&status, &currentWarehouseID)
+	var currentOrderDate time.Time
+	var currentTaxID *int
+	var currentTaxRate float64
+	var currentSubtotal float64
+	err = tx.QueryRow(ctx,
+		`SELECT status, warehouse_id, order_date, tax_id, tax_rate, subtotal FROM sales_orders WHERE id = $1 FOR UPDATE`, id).
+		Scan(&status, &currentWarehouseID, &currentOrderDate, &currentTaxID, &currentTaxRate, &currentSubtotal)
 	if err != nil {
 		return nil, err
 	}
@@ -288,6 +307,20 @@ func (r *SalesRepo) Update(ctx context.Context, id int, req model.UpdateSalesOrd
 		effectiveWarehouseID = req.WarehouseID
 	}
 
+	effectiveOrderDate := currentOrderDate.Format("2006-01-02")
+	if req.OrderDate != "" {
+		effectiveOrderDate = req.OrderDate
+	}
+
+	resolvedTaxID := currentTaxID
+	taxRate := currentTaxRate
+	if req.TaxID != nil {
+		resolvedTaxID, taxRate, err = resolveTaxForOrder(ctx, tx, req.TaxID, effectiveOrderDate, "sales")
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if len(req.Items) > 0 {
 		for _, item := range req.Items {
 			if item.UnitPrice < 0 {
@@ -298,7 +331,6 @@ func (r *SalesRepo) Update(ctx context.Context, id int, req model.UpdateSalesOrd
 			return nil, err
 		}
 	} else if req.WarehouseID > 0 && req.WarehouseID != currentWarehouseID {
-		// Re-validate existing items against the newly selected warehouse
 		rows, err := tx.Query(ctx,
 			`SELECT product_id, quantity, unit_price FROM sales_order_items WHERE so_id = $1`, id)
 		if err != nil {
@@ -321,10 +353,10 @@ func (r *SalesRepo) Update(ctx context.Context, id int, req model.UpdateSalesOrd
 		}
 	}
 
-	if req.CustomerID != 0 || req.WarehouseID > 0 || req.OrderDate != "" || req.Notes != "" {
-		query := `UPDATE sales_orders SET updated_at = NOW()`
-		args := []interface{}{}
-		argIdx := 1
+	if req.CustomerID != 0 || req.WarehouseID > 0 || req.OrderDate != "" || req.Notes != "" || req.TaxID != nil {
+		query := `UPDATE sales_orders SET updated_at = NOW(), tax_id = $1, tax_rate = $2`
+		args := []interface{}{resolvedTaxID, taxRate}
+		argIdx := 3
 		if req.CustomerID != 0 {
 			query += fmt.Sprintf(", customer_id = $%d", argIdx)
 			args = append(args, req.CustomerID)
@@ -353,16 +385,17 @@ func (r *SalesRepo) Update(ctx context.Context, id int, req model.UpdateSalesOrd
 		}
 	}
 
+	subtotal := currentSubtotal
 	if len(req.Items) > 0 {
 		_, err = tx.Exec(ctx, `DELETE FROM sales_order_items WHERE so_id = $1`, id)
 		if err != nil {
 			return nil, err
 		}
 
-		var totalAmount float64
+		subtotal = 0
 		for _, item := range req.Items {
-			total := item.Quantity * item.UnitPrice
-			totalAmount += total
+			total := roundMoney(item.Quantity * item.UnitPrice)
+			subtotal += total
 			_, err = tx.Exec(ctx,
 				`INSERT INTO sales_order_items (so_id, product_id, quantity, unit_price, total_price) VALUES ($1, $2, $3, $4, $5)`,
 				id, item.ProductID, item.Quantity, item.UnitPrice, total)
@@ -370,11 +403,15 @@ func (r *SalesRepo) Update(ctx context.Context, id int, req model.UpdateSalesOrd
 				return nil, err
 			}
 		}
+		subtotal = roundMoney(subtotal)
+	}
 
-		_, err = tx.Exec(ctx, `UPDATE sales_orders SET total_amount = $1, updated_at = NOW() WHERE id = $2`, totalAmount, id)
-		if err != nil {
-			return nil, err
-		}
+	taxAmount, totalAmount := calculateTaxTotals(subtotal, taxRate)
+	_, err = tx.Exec(ctx,
+		`UPDATE sales_orders SET subtotal = $1, tax_amount = $2, total_amount = $3, updated_at = NOW() WHERE id = $4`,
+		subtotal, taxAmount, totalAmount, id)
+	if err != nil {
+		return nil, err
 	}
 
 	if err = tx.Commit(ctx); err != nil {
@@ -418,7 +455,6 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 		return fmt.Errorf("invalid status transition from '%s' to '%s'", currentStatus, status)
 	}
 
-	// Re-check stock when confirming a draft order in case stock dropped via adjustment
 	if status == "confirmed" {
 		rows, err := tx.Query(ctx,
 			`SELECT product_id, quantity, unit_price FROM sales_order_items WHERE so_id = $1`, id)
@@ -440,7 +476,6 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 		}
 	}
 
-	// If delivering, aggregate quantities per product in sorted order, deduct from warehouse, and create AR
 	if status == "delivered" {
 		rows, err := tx.Query(ctx,
 			`SELECT soi.product_id, SUM(soi.quantity), p.cost
@@ -486,15 +521,19 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 			totalCOGS += item.Quantity * item.Cost
 		}
 
-		var totalAmount float64
+		var subtotal, taxAmount, totalAmount float64
 		var customerID int
 		var orderDate time.Time
 		var soNumber string
 		err = tx.QueryRow(ctx,
-			`SELECT customer_id, total_amount, order_date, so_number FROM sales_orders WHERE id = $1`, id).
-			Scan(&customerID, &totalAmount, &orderDate, &soNumber)
+			`SELECT customer_id, subtotal, tax_amount, total_amount, order_date, so_number FROM sales_orders WHERE id = $1`, id).
+			Scan(&customerID, &subtotal, &taxAmount, &totalAmount, &orderDate, &soNumber)
 		if err != nil {
 			return err
+		}
+		// Fallback for legacy rows created before tax columns existed
+		if subtotal == 0 && totalAmount > 0 {
+			subtotal = totalAmount
 		}
 
 		_, err = tx.Exec(ctx,
@@ -529,15 +568,29 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 			return err
 		}
 
+		// Debit AR (1200) for total invoice (subtotal + output tax)
 		if _, err = tx.Exec(ctx,
 			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, 'Accounts receivable')`,
 			jeID, arAccID, totalAmount); err != nil {
 			return err
 		}
+		// Credit Sales Revenue (4100) for net subtotal
 		if _, err = tx.Exec(ctx,
 			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'Sales revenue')`,
-			jeID, revenueAccID, totalAmount); err != nil {
+			jeID, revenueAccID, subtotal); err != nil {
 			return err
+		}
+		// Credit Output Tax (2200) when tax > 0
+		if taxAmount > 0 {
+			var outputTaxAccID int
+			if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '2200'`).Scan(&outputTaxAccID); err != nil {
+				return fmt.Errorf("output tax account (2200) not found: %w", err)
+			}
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'Output VAT (PPN Keluaran)')`,
+				jeID, outputTaxAccID, taxAmount); err != nil {
+				return err
+			}
 		}
 
 		if totalCOGS > 0 {

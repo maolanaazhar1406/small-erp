@@ -137,6 +137,14 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 			r.Put("/sales-orders/{id}", middleware.RequirePermission("sales:update", soHandler.Update))
 			r.Patch("/sales-orders/{id}/status", middleware.RequirePermission("sales:update", soHandler.UpdateStatus))
 
+			// Tax rates (dynamic annual/period VAT configuration)
+			taxHandler := handler.NewTaxHandler(db)
+			r.Get("/taxes", middleware.RequirePermission("finance:read", taxHandler.List))
+			r.Post("/taxes", middleware.RequirePermission("finance:create", taxHandler.Create))
+			r.Get("/taxes/{id}", middleware.RequirePermission("finance:read", taxHandler.GetByID))
+			r.Put("/taxes/{id}", middleware.RequirePermission("finance:update", taxHandler.Update))
+			r.Delete("/taxes/{id}", middleware.RequirePermission("finance:delete", taxHandler.Delete))
+
 			// Finance - Chart of Accounts
 			financeHandler := handler.NewFinanceHandler(db)
 			r.Get("/accounts", middleware.RequirePermission("finance:read", financeHandler.ListAccounts))
