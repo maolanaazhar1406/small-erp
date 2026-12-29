@@ -632,3 +632,400 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 
 	return tx.Commit(ctx)
 }
+
+// ---- Sales Return ----
+
+func (r *SalesRepo) generateSRNumber(ctx context.Context) (string, error) {
+	var count int
+	err := r.db.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM sales_returns`).Scan(&count)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("SR-%s-%04d", time.Now().Format("20060102"), count), nil
+}
+
+func (r *SalesRepo) ListSalesReturns(ctx context.Context, page, perPage int, q string, warehouseID int) ([]model.SalesReturn, int, error) {
+	var total int
+	err := r.db.QueryRow(ctx,
+		`SELECT COUNT(*) FROM sales_returns sr
+		 JOIN sales_orders so ON sr.so_id = so.id
+		 JOIN customers c ON so.customer_id = c.id
+		 WHERE ($1 = '' OR sr.sr_number ILIKE '%' || $1 || '%' OR so.so_number ILIKE '%' || $1 || '%' OR c.name ILIKE '%' || $1 || '%')
+		   AND ($2 = 0 OR sr.warehouse_id = $2)`, q, warehouseID).Scan(&total)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	offset := (page - 1) * perPage
+	rows, err := r.db.Query(ctx,
+		`SELECT sr.id, sr.sr_number, sr.so_id, so.so_number, c.name, sr.warehouse_id, w.name,
+		        sr.status, sr.approved_by, sr.approved_at,
+		        sr.return_date, sr.subtotal, sr.tax_rate, sr.tax_amount, sr.total_amount, sr.refund_amount, sr.refunded_amount, sr.refund_status,
+		        COALESCE(sr.notes, ''), COALESCE(sr.created_by, 0), sr.created_at
+		 FROM sales_returns sr
+		 JOIN sales_orders so ON sr.so_id = so.id
+		 JOIN customers c ON so.customer_id = c.id
+		 JOIN warehouses w ON sr.warehouse_id = w.id
+		 WHERE ($1 = '' OR sr.sr_number ILIKE '%' || $1 || '%' OR so.so_number ILIKE '%' || $1 || '%' OR c.name ILIKE '%' || $1 || '%')
+		   AND ($2 = 0 OR sr.warehouse_id = $2)
+		 ORDER BY sr.id DESC LIMIT $3 OFFSET $4`, q, warehouseID, perPage, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var returns []model.SalesReturn
+	for rows.Next() {
+		var sr model.SalesReturn
+		var returnDate time.Time
+		if err := rows.Scan(&sr.ID, &sr.SRNumber, &sr.SOID, &sr.SONumber, &sr.CustomerName,
+			&sr.WarehouseID, &sr.WarehouseName, &sr.Status, &sr.ApprovedBy, &sr.ApprovedAt,
+			&returnDate, &sr.Subtotal, &sr.TaxRate, &sr.TaxAmount, &sr.TotalAmount, &sr.RefundAmount, &sr.RefundedAmount, &sr.RefundStatus,
+			&sr.Notes, &sr.CreatedBy, &sr.CreatedAt); err != nil {
+			return nil, 0, err
+		}
+		sr.ReturnDate = returnDate.Format("2006-01-02")
+		returns = append(returns, sr)
+	}
+	return returns, total, nil
+}
+
+func (r *SalesRepo) FindSalesReturnByID(ctx context.Context, id int) (*model.SalesReturn, error) {
+	sr := &model.SalesReturn{}
+	var returnDate time.Time
+	err := r.db.QueryRow(ctx,
+		`SELECT sr.id, sr.sr_number, sr.so_id, so.so_number, c.name, sr.warehouse_id, w.name,
+		        sr.status, sr.approved_by, sr.approved_at,
+		        sr.return_date, sr.subtotal, sr.tax_rate, sr.tax_amount, sr.total_amount, sr.refund_amount, sr.refunded_amount, sr.refund_status,
+		        COALESCE(sr.notes, ''), COALESCE(sr.created_by, 0), sr.created_at
+		 FROM sales_returns sr
+		 JOIN sales_orders so ON sr.so_id = so.id
+		 JOIN customers c ON so.customer_id = c.id
+		 JOIN warehouses w ON sr.warehouse_id = w.id
+		 WHERE sr.id = $1`, id).Scan(
+		&sr.ID, &sr.SRNumber, &sr.SOID, &sr.SONumber, &sr.CustomerName,
+		&sr.WarehouseID, &sr.WarehouseName, &sr.Status, &sr.ApprovedBy, &sr.ApprovedAt,
+		&returnDate, &sr.Subtotal, &sr.TaxRate, &sr.TaxAmount, &sr.TotalAmount, &sr.RefundAmount, &sr.RefundedAmount, &sr.RefundStatus,
+		&sr.Notes, &sr.CreatedBy, &sr.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	sr.ReturnDate = returnDate.Format("2006-01-02")
+
+	rows, err := r.db.Query(ctx,
+		`SELECT sri.id, sri.sr_id, sri.so_item_id, sri.product_id, p.name,
+		        sri.quantity_returned, sri.unit_price, sri.total_price
+		 FROM sales_return_items sri
+		 JOIN products p ON sri.product_id = p.id
+		 WHERE sri.sr_id = $1 ORDER BY sri.id`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var item model.SalesReturnItem
+		if err := rows.Scan(&item.ID, &item.SRID, &item.SOItemID, &item.ProductID, &item.ProductName,
+			&item.QuantityReturned, &item.UnitPrice, &item.TotalPrice); err != nil {
+			return nil, err
+		}
+		sr.Items = append(sr.Items, item)
+	}
+	return sr, nil
+}
+
+func (r *SalesRepo) CreateSalesReturn(ctx context.Context, req model.CreateSalesReturnRequest, userID int) (*model.SalesReturn, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var soStatus string
+	var soWarehouseID int
+	var soTaxRate float64
+	err = tx.QueryRow(ctx,
+		`SELECT status, warehouse_id, tax_rate FROM sales_orders WHERE id = $1 FOR UPDATE`, req.SOID).
+		Scan(&soStatus, &soWarehouseID, &soTaxRate)
+	if err != nil {
+		return nil, fmt.Errorf("sales order not found: %w", err)
+	}
+	if soStatus != "delivered" {
+		return nil, fmt.Errorf("sales order must be in 'delivered' status to return goods, current: '%s'", soStatus)
+	}
+
+	warehouseID := req.WarehouseID
+	if warehouseID <= 0 {
+		warehouseID = soWarehouseID
+	}
+
+	var whExists int
+	if err = tx.QueryRow(ctx, `SELECT 1 FROM warehouses WHERE id = $1`, warehouseID).Scan(&whExists); err != nil {
+		return nil, fmt.Errorf("warehouse not found")
+	}
+
+	// Remaining returnable quantity: sold - pending/approved returns (rejected returns free up qty)
+	rows, err := tx.Query(ctx,
+		`SELECT soi.id, soi.product_id, soi.unit_price,
+		        soi.quantity - COALESCE((
+		            SELECT SUM(sri.quantity_returned)
+		            FROM sales_return_items sri
+		            JOIN sales_returns sr ON sr.id = sri.sr_id
+		            WHERE sr.so_id = $1 AND sr.status IN ('pending', 'approved') AND sri.so_item_id = soi.id
+		        ), 0) AS remaining
+		 FROM sales_order_items soi
+		 WHERE soi.so_id = $1`, req.SOID)
+	if err != nil {
+		return nil, err
+	}
+	allowed := make(map[int]returnableLine)
+	for rows.Next() {
+		var l returnableLine
+		if err := rows.Scan(&l.ItemID, &l.ProductID, &l.UnitPrice, &l.MaxReturnQty); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		allowed[l.ItemID] = l
+	}
+	rows.Close()
+
+	norm := make([]struct {
+		LineID    int
+		ProductID int
+		Quantity  float64
+	}, len(req.Items))
+	for i, it := range req.Items {
+		norm[i].LineID = it.SOItemID
+		norm[i].ProductID = it.ProductID
+		norm[i].Quantity = it.QuantityReturned
+	}
+
+	subtotal, err := validateReturnQuantities(norm, allowed)
+	if err != nil {
+		return nil, err
+	}
+	taxAmount, totalAmount := calculateTaxTotals(subtotal, soTaxRate)
+
+	srNumber, err := r.generateSRNumber(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var srID int
+	err = tx.QueryRow(ctx,
+		`INSERT INTO sales_returns (sr_number, so_id, warehouse_id, status, return_date, subtotal, tax_rate, tax_amount, total_amount, notes, created_by)
+		 VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+		srNumber, req.SOID, warehouseID, req.ReturnDate, subtotal, soTaxRate, taxAmount, totalAmount, req.Notes, userID).Scan(&srID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create sales return: %w", err)
+	}
+
+	for _, item := range req.Items {
+		ref := allowed[item.SOItemID]
+		lineTotal := roundMoney(item.QuantityReturned * ref.UnitPrice)
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO sales_return_items (sr_id, so_item_id, product_id, quantity_returned, unit_price, total_price)
+			 VALUES ($1, $2, $3, $4, $5, $6)`,
+			srID, item.SOItemID, item.ProductID, item.QuantityReturned, ref.UnitPrice, lineTotal); err != nil {
+			return nil, fmt.Errorf("failed to create sales return item: %w", err)
+		}
+	}
+
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.FindSalesReturnByID(ctx, srID)
+}
+
+func (r *SalesRepo) UpdateSalesReturnStatus(ctx context.Context, id int, status string, userID int) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var currentStatus, srNumber string
+	var soID, warehouseID int
+	var returnDate time.Time
+	var subtotal, taxAmount, totalAmount float64
+	err = tx.QueryRow(ctx,
+		`SELECT status, sr_number, so_id, warehouse_id, return_date, subtotal, tax_amount, total_amount
+		 FROM sales_returns WHERE id = $1 FOR UPDATE`, id).
+		Scan(&currentStatus, &srNumber, &soID, &warehouseID, &returnDate, &subtotal, &taxAmount, &totalAmount)
+	if err != nil {
+		return fmt.Errorf("sales return not found: %w", err)
+	}
+
+	if err := validateReturnStatusTransition(currentStatus, status); err != nil {
+		return err
+	}
+
+	refundAmount := 0.0
+	refundStatus := "none"
+
+	if status == "approved" {
+		rows, err := tx.Query(ctx,
+			`SELECT sri.product_id, SUM(sri.quantity_returned), p.cost
+			 FROM sales_return_items sri
+			 JOIN products p ON p.id = sri.product_id
+			 WHERE sri.sr_id = $1
+			 GROUP BY sri.product_id, p.cost
+			 ORDER BY sri.product_id`, id)
+		if err != nil {
+			return err
+		}
+		type retItem struct {
+			ProductID int
+			Quantity  float64
+			Cost      float64
+		}
+		var items []retItem
+		for rows.Next() {
+			var it retItem
+			if err := rows.Scan(&it.ProductID, &it.Quantity, &it.Cost); err != nil {
+				rows.Close()
+				return err
+			}
+			items = append(items, it)
+		}
+		rows.Close()
+
+		var totalCOGS float64
+		for _, item := range items {
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO inventory (product_id, warehouse_id, quantity, last_updated)
+				 VALUES ($1, $2, $3, NOW())
+				 ON CONFLICT (product_id, warehouse_id) DO UPDATE
+				 SET quantity = inventory.quantity + $3, last_updated = NOW()`,
+				item.ProductID, warehouseID, item.Quantity); err != nil {
+				return fmt.Errorf("failed to restore inventory: %w", err)
+			}
+
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO stock_movements (product_id, warehouse_id, movement_type, quantity, reference_type, reference_id, notes, created_by)
+				 VALUES ($1, $2, 'in', $3, 'sales_return', $4, $5, $6)`,
+				item.ProductID, warehouseID, item.Quantity, id, fmt.Sprintf("Sales return %s", srNumber), userID); err != nil {
+				return fmt.Errorf("failed to record stock movement: %w", err)
+			}
+			totalCOGS += roundMoney(item.Quantity * item.Cost)
+		}
+		totalCOGS = roundMoney(totalCOGS)
+
+		arReduction := 0.0
+		var arID int
+		var arAmount, arPaid float64
+		arErr := tx.QueryRow(ctx,
+			`SELECT id, amount, paid_amount FROM accounts_receivable WHERE so_id = $1 FOR UPDATE`, soID).
+			Scan(&arID, &arAmount, &arPaid)
+		if arErr == nil {
+			unpaid := roundMoney(arAmount - arPaid)
+			if unpaid > 0 {
+				if totalAmount <= unpaid {
+					arReduction = totalAmount
+				} else {
+					arReduction = unpaid
+				}
+				newARAmount := roundMoney(arAmount - arReduction)
+				newARStatus := "unpaid"
+				if arPaid > 0 && newARAmount > arPaid {
+					newARStatus = "partial"
+				} else if newARAmount <= arPaid {
+					newARStatus = "paid"
+				}
+				if _, err = tx.Exec(ctx,
+					`UPDATE accounts_receivable SET amount = $1, status = $2, updated_at = NOW() WHERE id = $3`,
+					newARAmount, newARStatus, arID); err != nil {
+					return fmt.Errorf("failed to adjust AR: %w", err)
+				}
+			}
+		}
+		refundAmount = roundMoney(totalAmount - arReduction)
+		if refundAmount > 0 {
+			refundStatus = "unpaid"
+		}
+
+		var jeID int
+		jeNumber := fmt.Sprintf("JE-SR-%04d", id)
+		err = tx.QueryRow(ctx,
+			`INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, reference_id, created_by)
+			 VALUES ($1, $2, $3, 'sales_return', $4, $5) RETURNING id`,
+			jeNumber, returnDate.Format("2006-01-02"), fmt.Sprintf("Sales return %s", srNumber), id, userID).Scan(&jeID)
+		if err != nil {
+			return fmt.Errorf("failed to create journal entry: %w", err)
+		}
+
+		var revenueAccID int
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '4100'`).Scan(&revenueAccID); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, 'Sales revenue reversal')`,
+			jeID, revenueAccID, subtotal); err != nil {
+			return err
+		}
+
+		if taxAmount > 0 {
+			var outputTaxAccID int
+			if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '2200'`).Scan(&outputTaxAccID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, 'Output VAT reversal')`,
+				jeID, outputTaxAccID, taxAmount); err != nil {
+				return err
+			}
+		}
+
+		if arReduction > 0 {
+			var arAccID int
+			if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1200'`).Scan(&arAccID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'AR reduction from sales return')`,
+				jeID, arAccID, arReduction); err != nil {
+				return err
+			}
+		}
+
+		if refundAmount > 0 {
+			var refundPayAccID int
+			if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '2110'`).Scan(&refundPayAccID); err != nil {
+				return fmt.Errorf("sales return payable account (2110) not found: %w", err)
+			}
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'Sales return refund payable')`,
+				jeID, refundPayAccID, refundAmount); err != nil {
+				return err
+			}
+		}
+
+		if totalCOGS > 0 {
+			var invAccID, cogsAccID int
+			if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1300'`).Scan(&invAccID); err != nil {
+				return err
+			}
+			if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '5100'`).Scan(&cogsAccID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, 'Inventory returned by customer')`,
+				jeID, invAccID, totalCOGS); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'COGS reversal')`,
+				jeID, cogsAccID, totalCOGS); err != nil {
+				return err
+			}
+		}
+	}
+
+	if _, err = tx.Exec(ctx,
+		`UPDATE sales_returns SET status = $1, approved_by = $2, approved_at = NOW(), refund_amount = $3, refund_status = $4 WHERE id = $5`,
+		status, userID, refundAmount, refundStatus, id); err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}

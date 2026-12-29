@@ -132,14 +132,17 @@ func (r *PurchaseRepo) FindByID(ctx context.Context, id int) (*model.PurchaseOrd
 	o := &model.PurchaseOrder{}
 	var orderDate time.Time
 	err := r.db.QueryRow(ctx,
-		`SELECT po.id, po.po_number, po.supplier_id, s.name, po.tax_id, COALESCE(t.name, ''),
+		`SELECT po.id, po.po_number, po.supplier_id, s.name, gr.warehouse_id, COALESCE(w.name, ''),
+		        po.tax_id, COALESCE(t.name, ''),
 		        po.tax_rate, po.subtotal, po.tax_amount, po.order_date, po.status,
 		        po.total_amount, po.notes, po.created_by, po.created_at, po.updated_at
 		 FROM purchase_orders po
 		 JOIN suppliers s ON po.supplier_id = s.id
+		 LEFT JOIN goods_receipts gr ON gr.po_id = po.id
+		 LEFT JOIN warehouses w ON gr.warehouse_id = w.id
 		 LEFT JOIN tax_rates t ON po.tax_id = t.id
 		 WHERE po.id = $1`, id).Scan(
-		&o.ID, &o.PONumber, &o.SupplierID, &o.SupplierName,
+		&o.ID, &o.PONumber, &o.SupplierID, &o.SupplierName, &o.WarehouseID, &o.WarehouseName,
 		&o.TaxID, &o.TaxName, &o.TaxRate, &o.Subtotal, &o.TaxAmount,
 		&orderDate, &o.Status, &o.TotalAmount, &o.Notes, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt)
 	if err != nil {
@@ -623,4 +626,427 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 		return nil, err
 	}
 	return r.FindGoodsReceiptByID(ctx, grID)
+}
+
+// ---- Purchase Return ----
+
+type returnableLine struct {
+	ItemID       int
+	ProductID    int
+	MaxReturnQty float64
+	UnitPrice    float64
+}
+
+func validateReturnStatusTransition(currentStatus, nextStatus string) error {
+	if currentStatus != "pending" {
+		return fmt.Errorf("return has already been %s", currentStatus)
+	}
+	if nextStatus != "approved" && nextStatus != "rejected" {
+		return fmt.Errorf("invalid return status %q: must be 'approved' or 'rejected'", nextStatus)
+	}
+	return nil
+}
+
+func validateReturnQuantities(items []struct {
+	LineID    int
+	ProductID int
+	Quantity  float64
+}, allowed map[int]returnableLine) (float64, error) {
+	if len(items) == 0 {
+		return 0, fmt.Errorf("at least one item is required")
+	}
+	seen := make(map[int]bool, len(items))
+	var subtotal float64
+	for _, item := range items {
+		if item.LineID <= 0 {
+			return 0, fmt.Errorf("order item reference is required")
+		}
+		if item.ProductID <= 0 {
+			return 0, fmt.Errorf("product_id is required")
+		}
+		if item.Quantity <= 0 {
+			return 0, fmt.Errorf("quantity_returned for product %d must be greater than zero", item.ProductID)
+		}
+		if seen[item.LineID] {
+			return 0, fmt.Errorf("duplicate order item %d in return", item.LineID)
+		}
+		seen[item.LineID] = true
+
+		ref, ok := allowed[item.LineID]
+		if !ok {
+			return 0, fmt.Errorf("order item %d does not belong to this order", item.LineID)
+		}
+		if ref.ProductID != item.ProductID {
+			return 0, fmt.Errorf("product_id %d does not match order item %d", item.ProductID, item.LineID)
+		}
+		if item.Quantity > ref.MaxReturnQty {
+			return 0, fmt.Errorf("quantity_returned %.2f exceeds remaining returnable quantity %.2f",
+				item.Quantity, ref.MaxReturnQty)
+		}
+		subtotal += roundMoney(item.Quantity * ref.UnitPrice)
+	}
+	return roundMoney(subtotal), nil
+}
+
+func (r *PurchaseRepo) generatePRNumber(ctx context.Context) (string, error) {
+	var count int
+	err := r.db.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM purchase_returns`).Scan(&count)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("PR-%s-%04d", time.Now().Format("20060102"), count), nil
+}
+
+func (r *PurchaseRepo) ListPurchaseReturns(ctx context.Context, page, perPage int, q string, warehouseID int) ([]model.PurchaseReturn, int, error) {
+	var total int
+	err := r.db.QueryRow(ctx,
+		`SELECT COUNT(*) FROM purchase_returns pr
+		 JOIN purchase_orders po ON pr.po_id = po.id
+		 JOIN suppliers s ON po.supplier_id = s.id
+		 WHERE ($1 = '' OR pr.pr_number ILIKE '%' || $1 || '%' OR po.po_number ILIKE '%' || $1 || '%' OR s.name ILIKE '%' || $1 || '%')
+		   AND ($2 = 0 OR pr.warehouse_id = $2)`, q, warehouseID).Scan(&total)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	offset := (page - 1) * perPage
+	rows, err := r.db.Query(ctx,
+		`SELECT pr.id, pr.pr_number, pr.po_id, po.po_number, s.name, pr.warehouse_id, w.name,
+		        pr.status, pr.approved_by, pr.approved_at,
+		        pr.return_date, pr.subtotal, pr.tax_rate, pr.tax_amount, pr.total_amount, pr.refund_amount, pr.refunded_amount, pr.refund_status,
+		        COALESCE(pr.notes, ''), COALESCE(pr.created_by, 0), pr.created_at
+		 FROM purchase_returns pr
+		 JOIN purchase_orders po ON pr.po_id = po.id
+		 JOIN suppliers s ON po.supplier_id = s.id
+		 JOIN warehouses w ON pr.warehouse_id = w.id
+		 WHERE ($1 = '' OR pr.pr_number ILIKE '%' || $1 || '%' OR po.po_number ILIKE '%' || $1 || '%' OR s.name ILIKE '%' || $1 || '%')
+		   AND ($2 = 0 OR pr.warehouse_id = $2)
+		 ORDER BY pr.id DESC LIMIT $3 OFFSET $4`, q, warehouseID, perPage, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var returns []model.PurchaseReturn
+	for rows.Next() {
+		var pr model.PurchaseReturn
+		var returnDate time.Time
+		if err := rows.Scan(&pr.ID, &pr.PRNumber, &pr.POID, &pr.PONumber, &pr.SupplierName,
+			&pr.WarehouseID, &pr.WarehouseName, &pr.Status, &pr.ApprovedBy, &pr.ApprovedAt,
+			&returnDate, &pr.Subtotal, &pr.TaxRate, &pr.TaxAmount, &pr.TotalAmount, &pr.RefundAmount, &pr.RefundedAmount, &pr.RefundStatus,
+			&pr.Notes, &pr.CreatedBy, &pr.CreatedAt); err != nil {
+			return nil, 0, err
+		}
+		pr.ReturnDate = returnDate.Format("2006-01-02")
+		returns = append(returns, pr)
+	}
+	return returns, total, nil
+}
+
+func (r *PurchaseRepo) FindPurchaseReturnByID(ctx context.Context, id int) (*model.PurchaseReturn, error) {
+	pr := &model.PurchaseReturn{}
+	var returnDate time.Time
+	err := r.db.QueryRow(ctx,
+		`SELECT pr.id, pr.pr_number, pr.po_id, po.po_number, s.name, pr.warehouse_id, w.name,
+		        pr.status, pr.approved_by, pr.approved_at,
+		        pr.return_date, pr.subtotal, pr.tax_rate, pr.tax_amount, pr.total_amount, pr.refund_amount, pr.refunded_amount, pr.refund_status,
+		        COALESCE(pr.notes, ''), COALESCE(pr.created_by, 0), pr.created_at
+		 FROM purchase_returns pr
+		 JOIN purchase_orders po ON pr.po_id = po.id
+		 JOIN suppliers s ON po.supplier_id = s.id
+		 JOIN warehouses w ON pr.warehouse_id = w.id
+		 WHERE pr.id = $1`, id).Scan(
+		&pr.ID, &pr.PRNumber, &pr.POID, &pr.PONumber, &pr.SupplierName,
+		&pr.WarehouseID, &pr.WarehouseName, &pr.Status, &pr.ApprovedBy, &pr.ApprovedAt,
+		&returnDate, &pr.Subtotal, &pr.TaxRate, &pr.TaxAmount, &pr.TotalAmount, &pr.RefundAmount, &pr.RefundedAmount, &pr.RefundStatus,
+		&pr.Notes, &pr.CreatedBy, &pr.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	pr.ReturnDate = returnDate.Format("2006-01-02")
+
+	rows, err := r.db.Query(ctx,
+		`SELECT pri.id, pri.pr_id, pri.po_item_id, pri.product_id, p.name,
+		        pri.quantity_returned, pri.unit_price, pri.total_price
+		 FROM purchase_return_items pri
+		 JOIN products p ON pri.product_id = p.id
+		 WHERE pri.pr_id = $1 ORDER BY pri.id`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var item model.PurchaseReturnItem
+		if err := rows.Scan(&item.ID, &item.PRID, &item.POItemID, &item.ProductID, &item.ProductName,
+			&item.QuantityReturned, &item.UnitPrice, &item.TotalPrice); err != nil {
+			return nil, err
+		}
+		pr.Items = append(pr.Items, item)
+	}
+	return pr, nil
+}
+
+func (r *PurchaseRepo) CreatePurchaseReturn(ctx context.Context, req model.CreatePurchaseReturnRequest, userID int) (*model.PurchaseReturn, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var poStatus string
+	var poTaxRate float64
+	err = tx.QueryRow(ctx,
+		`SELECT status, tax_rate FROM purchase_orders WHERE id = $1 FOR UPDATE`, req.POID).
+		Scan(&poStatus, &poTaxRate)
+	if err != nil {
+		return nil, fmt.Errorf("purchase order not found: %w", err)
+	}
+	if poStatus != "received" {
+		return nil, fmt.Errorf("purchase order must be in 'received' status to return goods, current: '%s'", poStatus)
+	}
+
+	var grWarehouseID int
+	if err = tx.QueryRow(ctx, `SELECT warehouse_id FROM goods_receipts WHERE po_id = $1 LIMIT 1`, req.POID).Scan(&grWarehouseID); err != nil {
+		return nil, fmt.Errorf("goods receipt not found for purchase order")
+	}
+	warehouseID := req.WarehouseID
+	if warehouseID <= 0 {
+		warehouseID = grWarehouseID
+	}
+
+	var whExists int
+	if err = tx.QueryRow(ctx, `SELECT 1 FROM warehouses WHERE id = $1`, warehouseID).Scan(&whExists); err != nil {
+		return nil, fmt.Errorf("warehouse not found")
+	}
+
+	// Remaining returnable quantity: received - pending/approved returns (rejected returns free up qty)
+	rows, err := tx.Query(ctx,
+		`SELECT poi.id, poi.product_id, poi.unit_price,
+		        COALESCE((SELECT SUM(gri.quantity_received) FROM goods_receipt_items gri JOIN goods_receipts gr ON gr.id = gri.gr_id WHERE gr.po_id = $1 AND gri.po_item_id = poi.id), 0)
+		        - COALESCE((SELECT SUM(pri.quantity_returned) FROM purchase_return_items pri JOIN purchase_returns pr ON pr.id = pri.pr_id WHERE pr.po_id = $1 AND pr.status IN ('pending', 'approved') AND pri.po_item_id = poi.id), 0) AS remaining
+		 FROM purchase_order_items poi
+		 WHERE poi.po_id = $1`, req.POID)
+	if err != nil {
+		return nil, err
+	}
+	allowed := make(map[int]returnableLine)
+	for rows.Next() {
+		var l returnableLine
+		if err := rows.Scan(&l.ItemID, &l.ProductID, &l.UnitPrice, &l.MaxReturnQty); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		allowed[l.ItemID] = l
+	}
+	rows.Close()
+
+	norm := make([]struct {
+		LineID    int
+		ProductID int
+		Quantity  float64
+	}, len(req.Items))
+	for i, it := range req.Items {
+		norm[i].LineID = it.POItemID
+		norm[i].ProductID = it.ProductID
+		norm[i].Quantity = it.QuantityReturned
+	}
+
+	subtotal, err := validateReturnQuantities(norm, allowed)
+	if err != nil {
+		return nil, err
+	}
+	taxAmount, totalAmount := calculateTaxTotals(subtotal, poTaxRate)
+
+	prNumber, err := r.generatePRNumber(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var prID int
+	err = tx.QueryRow(ctx,
+		`INSERT INTO purchase_returns (pr_number, po_id, warehouse_id, status, return_date, subtotal, tax_rate, tax_amount, total_amount, notes, created_by)
+		 VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+		prNumber, req.POID, warehouseID, req.ReturnDate, subtotal, poTaxRate, taxAmount, totalAmount, req.Notes, userID).Scan(&prID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create purchase return: %w", err)
+	}
+
+	for _, item := range req.Items {
+		ref := allowed[item.POItemID]
+		lineTotal := roundMoney(item.QuantityReturned * ref.UnitPrice)
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO purchase_return_items (pr_id, po_item_id, product_id, quantity_returned, unit_price, total_price)
+			 VALUES ($1, $2, $3, $4, $5, $6)`,
+			prID, item.POItemID, item.ProductID, item.QuantityReturned, ref.UnitPrice, lineTotal); err != nil {
+			return nil, fmt.Errorf("failed to create purchase return item: %w", err)
+		}
+	}
+
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.FindPurchaseReturnByID(ctx, prID)
+}
+
+func (r *PurchaseRepo) UpdatePurchaseReturnStatus(ctx context.Context, id int, status string, userID int) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var currentStatus, prNumber string
+	var poID, warehouseID int
+	var returnDate time.Time
+	var subtotal, taxAmount, totalAmount float64
+	err = tx.QueryRow(ctx,
+		`SELECT status, pr_number, po_id, warehouse_id, return_date, subtotal, tax_amount, total_amount
+		 FROM purchase_returns WHERE id = $1 FOR UPDATE`, id).
+		Scan(&currentStatus, &prNumber, &poID, &warehouseID, &returnDate, &subtotal, &taxAmount, &totalAmount)
+	if err != nil {
+		return fmt.Errorf("purchase return not found: %w", err)
+	}
+
+	if err := validateReturnStatusTransition(currentStatus, status); err != nil {
+		return err
+	}
+
+	refundAmount := 0.0
+	refundStatus := "none"
+
+	if status == "approved" {
+		rows, err := tx.Query(ctx,
+			`SELECT product_id, SUM(quantity_returned)
+			 FROM purchase_return_items
+			 WHERE pr_id = $1
+			 GROUP BY product_id
+			 ORDER BY product_id`, id)
+		if err != nil {
+			return err
+		}
+		type retItem struct {
+			ProductID int
+			Quantity  float64
+		}
+		var items []retItem
+		for rows.Next() {
+			var it retItem
+			if err := rows.Scan(&it.ProductID, &it.Quantity); err != nil {
+				rows.Close()
+				return err
+			}
+			items = append(items, it)
+		}
+		rows.Close()
+
+		for _, item := range items {
+			if err = deductInventory(ctx, tx, warehouseID, item.ProductID, item.Quantity); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO stock_movements (product_id, warehouse_id, movement_type, quantity, reference_type, reference_id, notes, created_by)
+				 VALUES ($1, $2, 'out', $3, 'purchase_return', $4, $5, $6)`,
+				item.ProductID, warehouseID, item.Quantity, id, fmt.Sprintf("Purchase return %s", prNumber), userID); err != nil {
+				return fmt.Errorf("failed to record stock movement: %w", err)
+			}
+		}
+
+		apReduction := 0.0
+		var apID int
+		var apAmount, apPaid float64
+		apErr := tx.QueryRow(ctx,
+			`SELECT id, amount, paid_amount FROM accounts_payable WHERE po_id = $1 FOR UPDATE`, poID).
+			Scan(&apID, &apAmount, &apPaid)
+		if apErr == nil {
+			unpaid := roundMoney(apAmount - apPaid)
+			if unpaid > 0 {
+				if totalAmount <= unpaid {
+					apReduction = totalAmount
+				} else {
+					apReduction = unpaid
+				}
+				newAPAmount := roundMoney(apAmount - apReduction)
+				newAPStatus := "unpaid"
+				if apPaid > 0 && newAPAmount > apPaid {
+					newAPStatus = "partial"
+				} else if newAPAmount <= apPaid {
+					newAPStatus = "paid"
+				}
+				if _, err = tx.Exec(ctx,
+					`UPDATE accounts_payable SET amount = $1, status = $2, updated_at = NOW() WHERE id = $3`,
+					newAPAmount, newAPStatus, apID); err != nil {
+					return fmt.Errorf("failed to adjust AP: %w", err)
+				}
+			}
+		}
+		refundAmount = roundMoney(totalAmount - apReduction)
+		if refundAmount > 0 {
+			refundStatus = "unpaid"
+		}
+
+		var jeID int
+		jeNumber := fmt.Sprintf("JE-PR-%04d", id)
+		err = tx.QueryRow(ctx,
+			`INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, reference_id, created_by)
+			 VALUES ($1, $2, $3, 'purchase_return', $4, $5) RETURNING id`,
+			jeNumber, returnDate.Format("2006-01-02"), fmt.Sprintf("Purchase return %s", prNumber), id, userID).Scan(&jeID)
+		if err != nil {
+			return fmt.Errorf("failed to create journal entry: %w", err)
+		}
+
+		if apReduction > 0 {
+			var apAccID int
+			if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '2100'`).Scan(&apAccID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, 'AP reduction from purchase return')`,
+				jeID, apAccID, apReduction); err != nil {
+				return err
+			}
+		}
+
+		if refundAmount > 0 {
+			var refundRecAccID int
+			if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1210'`).Scan(&refundRecAccID); err != nil {
+				return fmt.Errorf("purchase return receivable account (1210) not found: %w", err)
+			}
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, 'Purchase return refund receivable')`,
+				jeID, refundRecAccID, refundAmount); err != nil {
+				return err
+			}
+		}
+
+		var invAccID int
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1300'`).Scan(&invAccID); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'Inventory returned to supplier')`,
+			jeID, invAccID, subtotal); err != nil {
+			return err
+		}
+
+		if taxAmount > 0 {
+			var inputTaxAccID int
+			if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1400'`).Scan(&inputTaxAccID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'Input VAT reversal')`,
+				jeID, inputTaxAccID, taxAmount); err != nil {
+				return err
+			}
+		}
+	}
+
+	if _, err = tx.Exec(ctx,
+		`UPDATE purchase_returns SET status = $1, approved_by = $2, approved_at = NOW(), refund_amount = $3, refund_status = $4 WHERE id = $5`,
+		status, userID, refundAmount, refundStatus, id); err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
 }

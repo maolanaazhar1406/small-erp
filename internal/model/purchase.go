@@ -3,23 +3,25 @@ package model
 import "time"
 
 type PurchaseOrder struct {
-	ID           int                 `json:"id"`
-	PONumber     string              `json:"po_number"`
-	SupplierID   int                 `json:"supplier_id"`
-	SupplierName string              `json:"supplier_name,omitempty"`
-	TaxID        *int                `json:"tax_id,omitempty"`
-	TaxName      string              `json:"tax_name,omitempty"`
-	TaxRate      float64             `json:"tax_rate"`
-	Subtotal     float64             `json:"subtotal"`
-	TaxAmount    float64             `json:"tax_amount"`
-	OrderDate    string              `json:"order_date"`
-	Status       string              `json:"status"`
-	TotalAmount  float64             `json:"total_amount"`
-	Notes        string              `json:"notes"`
-	CreatedBy    int                 `json:"created_by"`
-	CreatedAt    time.Time           `json:"created_at"`
-	UpdatedAt    time.Time           `json:"updated_at"`
-	Items        []PurchaseOrderItem `json:"items,omitempty"`
+	ID            int                 `json:"id"`
+	PONumber      string              `json:"po_number"`
+	SupplierID    int                 `json:"supplier_id"`
+	SupplierName  string              `json:"supplier_name,omitempty"`
+	WarehouseID   *int                `json:"warehouse_id,omitempty"`
+	WarehouseName string              `json:"warehouse_name,omitempty"`
+	TaxID         *int                `json:"tax_id,omitempty"`
+	TaxName       string              `json:"tax_name,omitempty"`
+	TaxRate       float64             `json:"tax_rate"`
+	Subtotal      float64             `json:"subtotal"`
+	TaxAmount     float64             `json:"tax_amount"`
+	OrderDate     string              `json:"order_date"`
+	Status        string              `json:"status"`
+	TotalAmount   float64             `json:"total_amount"`
+	Notes         string              `json:"notes"`
+	CreatedBy     int                 `json:"created_by"`
+	CreatedAt     time.Time           `json:"created_at"`
+	UpdatedAt     time.Time           `json:"updated_at"`
+	Items         []PurchaseOrderItem `json:"items,omitempty"`
 }
 
 type PurchaseOrderItem struct {
@@ -96,4 +98,56 @@ type CreateGoodsReceiptItemRequest struct {
 	POItemID         int     `json:"po_item_id"`
 	ProductID        int     `json:"product_id"`
 	QuantityReceived float64 `json:"quantity_received"`
+}
+
+// ---- Purchase Return ----
+
+type PurchaseReturn struct {
+	Status         string               `json:"status"`
+	ApprovedBy     *int                 `json:"approved_by,omitempty"`
+	ApprovedAt     *time.Time           `json:"approved_at,omitempty"`
+	ID             int                  `json:"id"`
+	PRNumber       string               `json:"pr_number"`
+	POID           int                  `json:"po_id"`
+	PONumber       string               `json:"po_number,omitempty"`
+	SupplierName   string               `json:"supplier_name,omitempty"`
+	WarehouseID    int                  `json:"warehouse_id"`
+	WarehouseName  string               `json:"warehouse_name,omitempty"`
+	ReturnDate     string               `json:"return_date"`
+	Subtotal       float64              `json:"subtotal"`
+	TaxRate        float64              `json:"tax_rate"`
+	TaxAmount      float64              `json:"tax_amount"`
+	TotalAmount    float64              `json:"total_amount"`
+	RefundAmount   float64              `json:"refund_amount"`
+	RefundedAmount float64              `json:"refunded_amount"`
+	RefundStatus   string               `json:"refund_status"`
+	Notes          string               `json:"notes"`
+	CreatedBy      int                  `json:"created_by"`
+	CreatedAt      time.Time            `json:"created_at"`
+	Items          []PurchaseReturnItem `json:"items,omitempty"`
+}
+
+type PurchaseReturnItem struct {
+	ID               int     `json:"id"`
+	PRID             int     `json:"pr_id"`
+	POItemID         int     `json:"po_item_id"`
+	ProductID        int     `json:"product_id"`
+	ProductName      string  `json:"product_name,omitempty"`
+	QuantityReturned float64 `json:"quantity_returned"`
+	UnitPrice        float64 `json:"unit_price"`
+	TotalPrice       float64 `json:"total_price"`
+}
+
+type CreatePurchaseReturnRequest struct {
+	POID        int                               `json:"po_id"`
+	WarehouseID int                               `json:"warehouse_id"`
+	ReturnDate  string                            `json:"return_date"`
+	Notes       string                            `json:"notes"`
+	Items       []CreatePurchaseReturnItemRequest `json:"items"`
+}
+
+type CreatePurchaseReturnItemRequest struct {
+	POItemID         int     `json:"po_item_id"`
+	ProductID        int     `json:"product_id"`
+	QuantityReturned float64 `json:"quantity_returned"`
 }

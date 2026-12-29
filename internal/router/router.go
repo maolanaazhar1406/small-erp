@@ -115,6 +115,13 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 			r.Post("/goods-receipts", middleware.RequirePermission("purchases:create", grHandler.Create))
 			r.Get("/goods-receipts/{id}", middleware.RequirePermission("purchases:read", grHandler.GetByID))
 
+			// Purchase Return
+			prHandler := handler.NewPurchaseReturnHandler(db)
+			r.Get("/purchase-returns", middleware.RequirePermission("purchases:read", prHandler.List))
+			r.Post("/purchase-returns", middleware.RequirePermission("purchases:create", prHandler.Create))
+			r.Get("/purchase-returns/{id}", middleware.RequirePermission("purchases:read", prHandler.GetByID))
+			r.Patch("/purchase-returns/{id}/status", middleware.RequirePermission("purchases:update", prHandler.UpdateStatus))
+
 			// Warehouse management
 			warehouseHandler := handler.NewWarehouseHandler(db)
 			r.Get("/warehouses", middleware.RequirePermission("inventory:read", warehouseHandler.List))
@@ -136,6 +143,13 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 			r.Get("/sales-orders/{id}", middleware.RequirePermission("sales:read", soHandler.GetByID))
 			r.Put("/sales-orders/{id}", middleware.RequirePermission("sales:update", soHandler.Update))
 			r.Patch("/sales-orders/{id}/status", middleware.RequirePermission("sales:update", soHandler.UpdateStatus))
+
+			// Sales Return
+			srHandler := handler.NewSalesReturnHandler(db)
+			r.Get("/sales-returns", middleware.RequirePermission("sales:read", srHandler.List))
+			r.Post("/sales-returns", middleware.RequirePermission("sales:create", srHandler.Create))
+			r.Get("/sales-returns/{id}", middleware.RequirePermission("sales:read", srHandler.GetByID))
+			r.Patch("/sales-returns/{id}/status", middleware.RequirePermission("sales:update", srHandler.UpdateStatus))
 
 			// Tax rates (dynamic annual/period VAT configuration)
 			taxHandler := handler.NewTaxHandler(db)
@@ -168,6 +182,12 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 			r.Post("/payments", middleware.RequirePermission("finance:create", paymentHandler.Create))
 			r.Get("/payments/{id}", middleware.RequirePermission("finance:read", paymentHandler.GetByID))
 
+			// Return Refunds
+			refundHandler := handler.NewReturnRefundHandler(db)
+			r.Get("/return-refunds", middleware.RequirePermission("finance:read", refundHandler.List))
+			r.Post("/return-refunds", middleware.RequirePermission("finance:create", refundHandler.Create))
+			r.Get("/return-refunds/{id}", middleware.RequirePermission("finance:read", refundHandler.GetByID))
+
 			// Accounts Payable / Receivable
 			r.Get("/accounts-payable", middleware.RequirePermission("finance:read", financeHandler.ListAP))
 			r.Get("/accounts-receivable", middleware.RequirePermission("finance:read", financeHandler.ListAR))
@@ -183,6 +203,7 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 			r.Get("/reports/cash-flow", middleware.RequirePermission("reports:read", reportHandler.CashFlowReport))
 			r.Get("/reports/profit-loss", middleware.RequirePermission("reports:read", reportHandler.ProfitLossReport))
 			r.Get("/reports/balance-sheet", middleware.RequirePermission("reports:read", reportHandler.BalanceSheetReport))
+			r.Get("/reports/returns", middleware.RequirePermission("reports:read", reportHandler.ReturnReport))
 		})
 	})
 

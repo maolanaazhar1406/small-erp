@@ -4,6 +4,44 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
 
 ## Unreleased
 
+### 2026-12-29 — Integrasi retur ke laporan keuangan & menu Pengembalian Dana Retur
+
+- **Added**
+  - Migration `000008_add_return_refunds.up.sql` & `.down.sql`: akun COA `1210 Piutang Retur Pembelian` (Asset) dan `2110 Hutang Retur Penjualan` (Liability), kolom `refund_amount`/`refunded_amount`/`refund_status` di `purchase_returns` & `sales_returns`, serta tabel `return_refunds`.
+  - Endpoint `/api/v1/return-refunds` (`finance_repo.go`, `handler/finance.go`, `router.go`) untuk mencatat pencairan/penerimaan dana refund per akun Kas/Bank (`11xx`).
+  - Laporan baru `GET /api/v1/reports/returns` (`ReturnReport` di `report_repo.go` & `handler/report.go`).
+  - Unit test `TestValidateReturnRefund` di `finance_repo_test.go`.
+- **Changed**
+  - Approval retur tidak lagi langsung memotong `1100 Cash`, melainkan memisahkan bagian yang mengurangi AP/AR dengan sisa `refund_amount` di akun `1210` / `2110` agar pengembalian dana diproses di menu terpisah.
+  - `SalesReport`, `PurchaseReport`, `ProfitLossReport`, dan `CashFlowReport` kini menyertakan angka retur yang disetujui serta arus kas masuk/keluar dari `return_refunds`.
+- **Validation**
+  - `go test ./... -count=1` dan `go build ./cmd/server` lulus.
+
+### 2026-12-29 — Workflow approval pada Retur Pembelian & Retur Penjualan
+
+- **Added**
+  - Migration `000007_add_return_approval.up.sql` & `.down.sql`: kolom `status` (`pending` | `approved` | `rejected`), `approved_by`, dan `approved_at` pada `purchase_returns` dan `sales_returns`.
+  - Endpoint `PATCH /api/v1/purchase-returns/{id}/status` (`purchases:update`) dan `PATCH /api/v1/sales-returns/{id}/status` (`sales:update`).
+  - Unit test `TestValidateReturnStatusTransition` di `purchase_repo_test.go`.
+- **Changed**
+  - `CreatePurchaseReturn` dan `CreateSalesReturn` kini membuat retur dengan status `pending` tanpa mengubah stok, AP/AR, atau jurnal terlebih dahulu.
+  - Perubahan stok gudang, penyesuaian AP/AR, dan jurnal pembalik hanya dieksekusi sekali ketika retur diubah menjadi `approved`; jika `rejected`, stok dan akuntansi tidak berubah dan kuantiti order kembali tersedia untuk diretur ulang.
+- **Validation**
+  - `go test ./... -count=1` dan `go build ./cmd/server` lulus.
+
+### 2026-12-29 — Retur Pembelian (PO) dan Retur Penjualan (SO)
+
+- **Added**
+  - Migration `000006_add_returns.up.sql` & `.down.sql`: tabel `purchase_returns`, `purchase_return_items`, `sales_returns`, `sales_return_items`, serta relaksasi constraint `chk_ap_amount` / `chk_ar_amount` (`>= 0`) agar retur penuh pada order belum lunas dapat memotong AP/AR sampai nol.
+  - Endpoint `GET/POST /api/v1/purchase-returns`, `GET /api/v1/purchase-returns/{id}`, `GET/POST /api/v1/sales-returns`, dan `GET /api/v1/sales-returns/{id}` (`purchase_repo.go`, `sales_repo.go`, `handler/purchase.go`, `handler/sales.go`, `router.go`).
+  - `PurchaseRepo.FindByID` kini ikut menyertakan `warehouse_id` & `warehouse_name` dari `goods_receipts` untuk auto-fill retur pembelian.
+  - Unit test `TestValidateReturnQuantities` di `purchase_repo_test.go`.
+- **Changed**
+  - Retur pembelian memotong stok gudang (`stock_movements` tipe `out`), mengurangi AP (atau mencatat refund kas jika AP sudah lunas), serta membalik jurnal `1300 Inventory` dan `1400 Input Tax`.
+  - Retur penjualan mengembalikan stok gudang (`stock_movements` tipe `in`), mengurangi AR (atau mencatat refund kas jika AR sudah lunas), serta membalik jurnal `4100 Sales Revenue`, `2200 Output Tax`, dan HPP (`1300`/`5100`).
+- **Validation**
+  - `go test ./... -count=1` dan `go build ./cmd/server` lulus.
+
 ### 2026-12-29 — COA bank konvensional untuk pembayaran
 
 - **Added**

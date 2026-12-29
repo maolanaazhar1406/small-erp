@@ -76,11 +76,19 @@ func (r *ReportRepo) SalesReport(ctx context.Context, startDate, endDate string)
 		report = append(report, row)
 	}
 
+	var totalReturns float64
+	_ = r.db.QueryRow(ctx,
+		`SELECT COALESCE(SUM(total_amount), 0) FROM sales_returns
+		 WHERE status = 'approved' AND return_date BETWEEN $1 AND $2`,
+		startDate, endDate).Scan(&totalReturns)
+
 	summary := map[string]interface{}{
-		"total_sales":  totalSales,
-		"total_orders": count,
-		"period_start": startDate,
-		"period_end":   endDate,
+		"total_sales":   totalSales,
+		"sales_returns": totalReturns,
+		"net_sales":     totalSales - totalReturns,
+		"total_orders":  count,
+		"period_start":  startDate,
+		"period_end":    endDate,
 	}
 	return report, summary, nil
 }
@@ -109,11 +117,19 @@ func (r *ReportRepo) PurchaseReport(ctx context.Context, startDate, endDate stri
 		report = append(report, row)
 	}
 
+	var totalReturns float64
+	_ = r.db.QueryRow(ctx,
+		`SELECT COALESCE(SUM(total_amount), 0) FROM purchase_returns
+		 WHERE status = 'approved' AND return_date BETWEEN $1 AND $2`,
+		startDate, endDate).Scan(&totalReturns)
+
 	summary := map[string]interface{}{
-		"total_purchases": totalPurchases,
-		"total_orders":    count,
-		"period_start":    startDate,
-		"period_end":      endDate,
+		"total_purchases":  totalPurchases,
+		"purchase_returns": totalReturns,
+		"net_purchases":    totalPurchases - totalReturns,
+		"total_orders":     count,
+		"period_start":     startDate,
+		"period_end":       endDate,
 	}
 	return report, summary, nil
 }
@@ -286,12 +302,29 @@ func (r *ReportRepo) CashFlowReport(ctx context.Context, startDate, endDate stri
 		return nil, err
 	}
 
+	var prRefundIn, srRefundOut float64
+	_ = r.db.QueryRow(ctx,
+		`SELECT COALESCE(SUM(amount), 0) FROM return_refunds
+		 WHERE return_type = 'purchase_return' AND refund_date BETWEEN $1 AND $2`,
+		startDate, endDate).Scan(&prRefundIn)
+	_ = r.db.QueryRow(ctx,
+		`SELECT COALESCE(SUM(amount), 0) FROM return_refunds
+		 WHERE return_type = 'sales_return' AND refund_date BETWEEN $1 AND $2`,
+		startDate, endDate).Scan(&srRefundOut)
+
+	totalIn := cashIn + prRefundIn
+	totalOut := cashOut + srRefundOut
+
 	return map[string]interface{}{
-		"period_start":  startDate,
-		"period_end":    endDate,
-		"cash_inflow":   cashIn,
-		"cash_outflow":  cashOut,
-		"net_cash_flow": cashIn - cashOut,
+		"period_start":              startDate,
+		"period_end":                endDate,
+		"ar_payment_inflow":         cashIn,
+		"purchase_return_refund_in": prRefundIn,
+		"ap_payment_outflow":        cashOut,
+		"sales_return_refund_out":   srRefundOut,
+		"cash_inflow":               totalIn,
+		"cash_outflow":              totalOut,
+		"net_cash_flow":             totalIn - totalOut,
 	}, nil
 }
 
@@ -323,12 +356,24 @@ func (r *ReportRepo) ProfitLossReport(ctx context.Context, startDate, endDate st
 		return nil, err
 	}
 
+	var salesReturns, purchaseReturns float64
+	_ = r.db.QueryRow(ctx,
+		`SELECT COALESCE(SUM(subtotal), 0) FROM sales_returns
+		 WHERE status = 'approved' AND return_date BETWEEN $1 AND $2`,
+		startDate, endDate).Scan(&salesReturns)
+	_ = r.db.QueryRow(ctx,
+		`SELECT COALESCE(SUM(subtotal), 0) FROM purchase_returns
+		 WHERE status = 'approved' AND return_date BETWEEN $1 AND $2`,
+		startDate, endDate).Scan(&purchaseReturns)
+
 	return map[string]interface{}{
-		"period_start": startDate,
-		"period_end":   endDate,
-		"revenue":      revenue,
-		"expenses":     expenses,
-		"net_profit":   revenue - expenses,
+		"period_start":              startDate,
+		"period_end":                endDate,
+		"revenue":                   revenue,
+		"approved_sales_returns":    salesReturns,
+		"approved_purchase_returns": purchaseReturns,
+		"expenses":                  expenses,
+		"net_profit":                revenue - expenses,
 		"profit_margin": func() float64 {
 			if revenue > 0 {
 				return (revenue - expenses) / revenue * 100
@@ -405,4 +450,75 @@ func (r *ReportRepo) BalanceSheetReport(ctx context.Context, asOfDate string) (i
 		"total_liabilities_and_equity": totalLiabilities + totalEquity,
 		"is_balanced":                  fmt.Sprintf("%.2f", totalAssets) == fmt.Sprintf("%.2f", totalLiabilities+totalEquity),
 	}, nil
+}
+
+func (r *ReportRepo) ReturnReport(ctx context.Context, startDate, endDate string) (interface{}, map[string]interface{}, error) {
+	rows, err := r.db.Query(ctx,
+		`SELECT 'purchase_return' AS return_type, pr.pr_number AS return_number, po.po_number AS order_number,
+		        s.name AS party_name, w.name AS warehouse_name, pr.return_date::text, pr.status,
+		        pr.subtotal, pr.tax_amount, pr.total_amount, pr.refund_amount, pr.refunded_amount, pr.refund_status
+		 FROM purchase_returns pr
+		 JOIN purchase_orders po ON pr.po_id = po.id
+		 JOIN suppliers s ON po.supplier_id = s.id
+		 JOIN warehouses w ON pr.warehouse_id = w.id
+		 WHERE pr.return_date BETWEEN $1 AND $2
+		 UNION ALL
+		 SELECT 'sales_return' AS return_type, sr.sr_number AS return_number, so.so_number AS order_number,
+		        c.name AS party_name, w.name AS warehouse_name, sr.return_date::text, sr.status,
+		        sr.subtotal, sr.tax_amount, sr.total_amount, sr.refund_amount, sr.refunded_amount, sr.refund_status
+		 FROM sales_returns sr
+		 JOIN sales_orders so ON sr.so_id = so.id
+		 JOIN customers c ON so.customer_id = c.id
+		 JOIN warehouses w ON sr.warehouse_id = w.id
+		 WHERE sr.return_date BETWEEN $1 AND $2
+		 ORDER BY 6 DESC, 2 DESC`, startDate, endDate)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	var details []map[string]interface{}
+	var approvedPRTotal, approvedSRTotal, pendingRefundOut, pendingRefundIn float64
+	for rows.Next() {
+		var rType, rNum, oNum, party, wh, rDate, status, refStatus string
+		var sub, tax, total, refAmt, refdAmt float64
+		if err := rows.Scan(&rType, &rNum, &oNum, &party, &wh, &rDate, &status,
+			&sub, &tax, &total, &refAmt, &refdAmt, &refStatus); err != nil {
+			return nil, nil, err
+		}
+		if status == "approved" {
+			if rType == "purchase_return" {
+				approvedPRTotal += total
+				pendingRefundIn += refAmt - refdAmt
+			} else {
+				approvedSRTotal += total
+				pendingRefundOut += refAmt - refdAmt
+			}
+		}
+		details = append(details, map[string]interface{}{
+			"return_type":     rType,
+			"return_number":   rNum,
+			"order_number":    oNum,
+			"party_name":      party,
+			"warehouse_name":  wh,
+			"return_date":     rDate,
+			"status":          status,
+			"subtotal":        sub,
+			"tax_amount":      tax,
+			"total_amount":    total,
+			"refund_amount":   refAmt,
+			"refunded_amount": refdAmt,
+			"refund_status":   refStatus,
+		})
+	}
+
+	summary := map[string]interface{}{
+		"period_start":               startDate,
+		"period_end":                 endDate,
+		"total_purchase_returns":     approvedPRTotal,
+		"total_sales_returns":        approvedSRTotal,
+		"pending_purchase_refund_in": pendingRefundIn,
+		"pending_sales_refund_out":   pendingRefundOut,
+	}
+	return details, summary, nil
 }

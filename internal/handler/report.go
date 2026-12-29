@@ -136,3 +136,16 @@ func (h *ReportHandler) BalanceSheetReport(w http.ResponseWriter, r *http.Reques
 	}
 	model.RespondSuccess(w, http.StatusOK, "Balance sheet generated", report)
 }
+
+func (h *ReportHandler) ReturnReport(w http.ResponseWriter, r *http.Request) {
+	startDate, endDate := getDateRange(r)
+	details, summary, err := h.repo.ReturnReport(r.Context(), startDate, endDate)
+	if err != nil {
+		model.RespondError(w, http.StatusInternalServerError, "Failed to generate return report")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Return report generated", map[string]interface{}{
+		"summary": summary,
+		"details": details,
+	})
+}

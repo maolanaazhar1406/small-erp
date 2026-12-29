@@ -682,3 +682,245 @@ func (r *FinanceRepo) CreatePayment(ctx context.Context, req model.CreatePayment
 	}
 	return r.FindPaymentByID(ctx, pmtID)
 }
+
+// ---- Return Refunds ----
+
+func validateReturnRefund(returnStatus string, refundableAmount, refundedAmount, amount float64) (float64, string, error) {
+	if returnStatus != "approved" {
+		return 0, "", fmt.Errorf("return must be approved before processing refund (current status: %s)", returnStatus)
+	}
+	if amount <= 0 {
+		return 0, "", fmt.Errorf("refund amount must be greater than zero")
+	}
+	remaining := roundMoney(refundableAmount - refundedAmount)
+	if remaining <= 0 {
+		return 0, "", fmt.Errorf("this return has no remaining refundable balance")
+	}
+	if amount > remaining {
+		return 0, "", fmt.Errorf("refund amount (%.2f) exceeds remaining refundable balance (%.2f)", amount, remaining)
+	}
+	newRefunded := roundMoney(refundedAmount + amount)
+	status := "partial"
+	if newRefunded >= refundableAmount {
+		status = "paid"
+	}
+	return newRefunded, status, nil
+}
+
+func (r *FinanceRepo) generateRefundNumber(ctx context.Context) (string, error) {
+	var count int
+	err := r.db.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM return_refunds`).Scan(&count)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("RFD-%s-%04d", time.Now().Format("20060102"), count), nil
+}
+
+func (r *FinanceRepo) ListReturnRefunds(ctx context.Context, page, perPage int, q, returnType string) ([]model.ReturnRefund, int, error) {
+	var total int
+	err := r.db.QueryRow(ctx,
+		`SELECT COUNT(*) FROM return_refunds rr
+		 LEFT JOIN purchase_returns pr ON rr.reference_id = pr.id AND rr.return_type = 'purchase_return'
+		 LEFT JOIN sales_returns sr ON rr.reference_id = sr.id AND rr.return_type = 'sales_return'
+		 WHERE ($1 = '' OR rr.refund_number ILIKE '%' || $1 || '%'
+		        OR COALESCE(pr.pr_number, sr.sr_number, '') ILIKE '%' || $1 || '%')
+		   AND ($2 = '' OR rr.return_type = $2)`, q, returnType).Scan(&total)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	offset := (page - 1) * perPage
+	rows, err := r.db.Query(ctx,
+		`SELECT rr.id, rr.refund_number, rr.return_type, rr.reference_id,
+		        COALESCE(pr.pr_number, sr.sr_number, '') AS return_number,
+		        COALESCE(sup.name, cust.name, '') AS party_name,
+		        rr.account_id, COALESCE(coa.code, ''), COALESCE(coa.name, ''),
+		        rr.amount, rr.refund_date, rr.refund_method,
+		        COALESCE(rr.notes, ''), COALESCE(rr.created_by, 0), rr.created_at
+		 FROM return_refunds rr
+		 LEFT JOIN purchase_returns pr ON rr.reference_id = pr.id AND rr.return_type = 'purchase_return'
+		 LEFT JOIN purchase_orders po ON pr.po_id = po.id
+		 LEFT JOIN suppliers sup ON po.supplier_id = sup.id
+		 LEFT JOIN sales_returns sr ON rr.reference_id = sr.id AND rr.return_type = 'sales_return'
+		 LEFT JOIN sales_orders so ON sr.so_id = so.id
+		 LEFT JOIN customers cust ON so.customer_id = cust.id
+		 LEFT JOIN chart_of_accounts coa ON rr.account_id = coa.id
+		 WHERE ($1 = '' OR rr.refund_number ILIKE '%' || $1 || '%'
+		        OR COALESCE(pr.pr_number, sr.sr_number, '') ILIKE '%' || $1 || '%')
+		   AND ($2 = '' OR rr.return_type = $2)
+		 ORDER BY rr.id DESC LIMIT $3 OFFSET $4`, q, returnType, perPage, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var list []model.ReturnRefund
+	for rows.Next() {
+		var rr model.ReturnRefund
+		var refundDate time.Time
+		if err := rows.Scan(&rr.ID, &rr.RefundNumber, &rr.ReturnType, &rr.ReferenceID, &rr.ReferenceNumber,
+			&rr.PartyName, &rr.AccountID, &rr.AccountCode, &rr.AccountName,
+			&rr.Amount, &refundDate, &rr.RefundMethod, &rr.Notes, &rr.CreatedBy, &rr.CreatedAt); err != nil {
+			return nil, 0, err
+		}
+		rr.RefundDate = refundDate.Format("2006-01-02")
+		list = append(list, rr)
+	}
+	return list, total, nil
+}
+
+func (r *FinanceRepo) FindReturnRefundByID(ctx context.Context, id int) (*model.ReturnRefund, error) {
+	rr := &model.ReturnRefund{}
+	var refundDate time.Time
+	err := r.db.QueryRow(ctx,
+		`SELECT rr.id, rr.refund_number, rr.return_type, rr.reference_id,
+		        COALESCE(pr.pr_number, sr.sr_number, '') AS return_number,
+		        COALESCE(sup.name, cust.name, '') AS party_name,
+		        rr.account_id, COALESCE(coa.code, ''), COALESCE(coa.name, ''),
+		        rr.amount, rr.refund_date, rr.refund_method,
+		        COALESCE(rr.notes, ''), COALESCE(rr.created_by, 0), rr.created_at
+		 FROM return_refunds rr
+		 LEFT JOIN purchase_returns pr ON rr.reference_id = pr.id AND rr.return_type = 'purchase_return'
+		 LEFT JOIN purchase_orders po ON pr.po_id = po.id
+		 LEFT JOIN suppliers sup ON po.supplier_id = sup.id
+		 LEFT JOIN sales_returns sr ON rr.reference_id = sr.id AND rr.return_type = 'sales_return'
+		 LEFT JOIN sales_orders so ON sr.so_id = so.id
+		 LEFT JOIN customers cust ON so.customer_id = cust.id
+		 LEFT JOIN chart_of_accounts coa ON rr.account_id = coa.id
+		 WHERE rr.id = $1`, id).Scan(
+		&rr.ID, &rr.RefundNumber, &rr.ReturnType, &rr.ReferenceID, &rr.ReferenceNumber,
+		&rr.PartyName, &rr.AccountID, &rr.AccountCode, &rr.AccountName,
+		&rr.Amount, &refundDate, &rr.RefundMethod, &rr.Notes, &rr.CreatedBy, &rr.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	rr.RefundDate = refundDate.Format("2006-01-02")
+	return rr, nil
+}
+
+func (r *FinanceRepo) CreateReturnRefund(ctx context.Context, req model.CreateReturnRefundRequest, userID int) (*model.ReturnRefund, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	refundMethod := req.RefundMethod
+	if refundMethod == "" {
+		refundMethod = "bank_transfer"
+	}
+
+	accountID, accountName, err := resolvePaymentAccount(ctx, tx, req.AccountID, refundMethod)
+	if err != nil {
+		return nil, err
+	}
+
+	refundNumber, err := r.generateRefundNumber(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var jeID int
+	jeNumber := fmt.Sprintf("JE-RFD-%s", refundNumber)
+
+	switch req.ReturnType {
+	case "purchase_return":
+		var retStatus, prNumber string
+		var refundable, refunded float64
+		err = tx.QueryRow(ctx,
+			`SELECT status, pr_number, refund_amount, refunded_amount FROM purchase_returns WHERE id = $1 FOR UPDATE`,
+			req.ReferenceID).Scan(&retStatus, &prNumber, &refundable, &refunded)
+		if err != nil {
+			return nil, fmt.Errorf("purchase return not found: %w", err)
+		}
+		newRefunded, newStatus, err := validateReturnRefund(retStatus, refundable, refunded, req.Amount)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx,
+			`UPDATE purchase_returns SET refunded_amount = $1, refund_status = $2 WHERE id = $3`,
+			newRefunded, newStatus, req.ReferenceID); err != nil {
+			return nil, err
+		}
+
+		if err = tx.QueryRow(ctx,
+			`INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, reference_id, created_by)
+			 VALUES ($1, $2, $3, 'return_refund', $4, $5) RETURNING id`,
+			jeNumber, req.RefundDate, fmt.Sprintf("Refund received for %s", prNumber), req.ReferenceID, userID).Scan(&jeID); err != nil {
+			return nil, err
+		}
+
+		var recAccID int
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1210'`).Scan(&recAccID); err != nil {
+			return nil, fmt.Errorf("purchase return receivable account (1210) not found: %w", err)
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, $4)`,
+			jeID, accountID, req.Amount, fmt.Sprintf("Refund received via %s", accountName)); err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'Purchase return receivable settled')`,
+			jeID, recAccID, req.Amount); err != nil {
+			return nil, err
+		}
+
+	case "sales_return":
+		var retStatus, srNumber string
+		var refundable, refunded float64
+		err = tx.QueryRow(ctx,
+			`SELECT status, sr_number, refund_amount, refunded_amount FROM sales_returns WHERE id = $1 FOR UPDATE`,
+			req.ReferenceID).Scan(&retStatus, &srNumber, &refundable, &refunded)
+		if err != nil {
+			return nil, fmt.Errorf("sales return not found: %w", err)
+		}
+		newRefunded, newStatus, err := validateReturnRefund(retStatus, refundable, refunded, req.Amount)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx,
+			`UPDATE sales_returns SET refunded_amount = $1, refund_status = $2 WHERE id = $3`,
+			newRefunded, newStatus, req.ReferenceID); err != nil {
+			return nil, err
+		}
+
+		if err = tx.QueryRow(ctx,
+			`INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, reference_id, created_by)
+			 VALUES ($1, $2, $3, 'return_refund', $4, $5) RETURNING id`,
+			jeNumber, req.RefundDate, fmt.Sprintf("Refund paid for %s", srNumber), req.ReferenceID, userID).Scan(&jeID); err != nil {
+			return nil, err
+		}
+
+		var payAccID int
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '2110'`).Scan(&payAccID); err != nil {
+			return nil, fmt.Errorf("sales return payable account (2110) not found: %w", err)
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, 'Sales return payable settled')`,
+			jeID, payAccID, req.Amount); err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, $4)`,
+			jeID, accountID, req.Amount, fmt.Sprintf("Refund paid via %s", accountName)); err != nil {
+			return nil, err
+		}
+
+	default:
+		return nil, fmt.Errorf("invalid return_type: must be 'purchase_return' or 'sales_return'")
+	}
+
+	var rrID int
+	err = tx.QueryRow(ctx,
+		`INSERT INTO return_refunds (refund_number, return_type, reference_id, account_id, amount, refund_date, refund_method, notes, created_by)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+		refundNumber, req.ReturnType, req.ReferenceID, accountID, req.Amount, req.RefundDate, refundMethod, req.Notes, userID).Scan(&rrID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create return refund: %w", err)
+	}
+
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.FindReturnRefundByID(ctx, rrID)
+}

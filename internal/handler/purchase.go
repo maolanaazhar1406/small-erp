@@ -175,3 +175,88 @@ func (h *GoodsReceiptHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 	}
 	model.RespondSuccess(w, http.StatusOK, "Goods receipt retrieved", gr)
 }
+
+// ---- Purchase Return Handler ----
+
+type PurchaseReturnHandler struct {
+	repo *repository.PurchaseRepo
+}
+
+func NewPurchaseReturnHandler(db *pgxpool.Pool) *PurchaseReturnHandler {
+	return &PurchaseReturnHandler{repo: repository.NewPurchaseRepo(db)}
+}
+
+func (h *PurchaseReturnHandler) List(w http.ResponseWriter, r *http.Request) {
+	page, perPage := model.GetPaginationParams(r)
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	warehouseID := 0
+	if wid := r.URL.Query().Get("warehouse_id"); wid != "" {
+		warehouseID, _ = strconv.Atoi(wid)
+	}
+	returns, total, err := h.repo.ListPurchaseReturns(r.Context(), page, perPage, q, warehouseID)
+	if err != nil {
+		model.RespondError(w, http.StatusInternalServerError, "Failed to list purchase returns")
+		return
+	}
+	model.RespondSuccessWithMeta(w, http.StatusOK, "Purchase returns retrieved", returns, &model.Meta{Page: page, PerPage: perPage, Total: total})
+}
+
+func (h *PurchaseReturnHandler) Create(w http.ResponseWriter, r *http.Request) {
+	var req model.CreatePurchaseReturnRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		model.RespondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	var errs []model.FieldError
+	if req.POID == 0 {
+		errs = append(errs, model.FieldError{Field: "po_id", Message: "is required"})
+	}
+	if req.ReturnDate == "" {
+		errs = append(errs, model.FieldError{Field: "return_date", Message: "is required"})
+	}
+	if len(req.Items) == 0 {
+		errs = append(errs, model.FieldError{Field: "items", Message: "at least one item is required"})
+	}
+	if len(errs) > 0 {
+		model.RespondValidationError(w, "Validation failed", errs)
+		return
+	}
+
+	userID := middleware.GetUserIDFromContext(r.Context())
+	pr, err := h.repo.CreatePurchaseReturn(r.Context(), req, userID)
+	if err != nil {
+		model.RespondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	model.RespondSuccess(w, http.StatusCreated, "Purchase return created", pr)
+}
+
+func (h *PurchaseReturnHandler) GetByID(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	pr, err := h.repo.FindPurchaseReturnByID(r.Context(), id)
+	if err != nil {
+		model.RespondError(w, http.StatusNotFound, "Purchase return not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Purchase return retrieved", pr)
+}
+
+func (h *PurchaseReturnHandler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	var req model.UpdateStatusRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		model.RespondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	if req.Status == "" {
+		model.RespondValidationError(w, "Validation failed", []model.FieldError{{Field: "status", Message: "is required"}})
+		return
+	}
+	userID := middleware.GetUserIDFromContext(r.Context())
+	if err := h.repo.UpdatePurchaseReturnStatus(r.Context(), id, req.Status, userID); err != nil {
+		model.RespondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Purchase return status updated", nil)
+}

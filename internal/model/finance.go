@@ -192,3 +192,33 @@ type UpdateTaxRateRequest struct {
 	IsDefault     *bool    `json:"is_default,omitempty"`
 	IsActive      *bool    `json:"is_active,omitempty"`
 }
+
+// ---- Return Refunds ----
+
+type ReturnRefund struct {
+	ID              int       `json:"id"`
+	RefundNumber    string    `json:"refund_number"`
+	ReturnType      string    `json:"return_type"`
+	ReferenceID     int       `json:"reference_id"`
+	ReferenceNumber string    `json:"return_number,omitempty"`
+	PartyName       string    `json:"party_name,omitempty"`
+	AccountID       int       `json:"account_id"`
+	AccountCode     string    `json:"account_code,omitempty"`
+	AccountName     string    `json:"account_name,omitempty"`
+	Amount          float64   `json:"amount"`
+	RefundDate      string    `json:"refund_date"`
+	RefundMethod    string    `json:"refund_method"`
+	Notes           string    `json:"notes"`
+	CreatedBy       int       `json:"created_by"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+type CreateReturnRefundRequest struct {
+	ReturnType   string  `json:"return_type"`
+	ReferenceID  int     `json:"reference_id"`
+	AccountID    *int    `json:"account_id,omitempty"`
+	Amount       float64 `json:"amount"`
+	RefundDate   string  `json:"refund_date"`
+	RefundMethod string  `json:"refund_method"`
+	Notes        string  `json:"notes"`
+}

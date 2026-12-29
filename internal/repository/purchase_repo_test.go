@@ -81,3 +81,64 @@ func TestValidateGoodsReceiptItemsRejectsInvalidReferencesAndOverReceipts(t *tes
 		t.Fatalf("expected duplicate po_item_id error, got %v", err)
 	}
 }
+
+func TestValidateReturnQuantities(t *testing.T) {
+	allowed := map[int]returnableLine{
+		10: {ItemID: 10, ProductID: 1, MaxReturnQty: 5, UnitPrice: 100000},
+		11: {ItemID: 11, ProductID: 2, MaxReturnQty: 2, UnitPrice: 50000},
+	}
+
+	sub, err := validateReturnQuantities([]struct {
+		LineID    int
+		ProductID int
+		Quantity  float64
+	}{
+		{LineID: 10, ProductID: 1, Quantity: 2},
+		{LineID: 11, ProductID: 2, Quantity: 1},
+	}, allowed)
+	if err != nil {
+		t.Fatalf("expected valid partial return, got %v", err)
+	}
+	if sub != 250000 {
+		t.Fatalf("got subtotal=%.2f, want 250000.00", sub)
+	}
+
+	// Exceeding remaining returnable quantity must fail
+	if _, err := validateReturnQuantities([]struct {
+		LineID    int
+		ProductID int
+		Quantity  float64
+	}{
+		{LineID: 10, ProductID: 1, Quantity: 6},
+	}, allowed); err == nil || !strings.Contains(err.Error(), "exceeds remaining returnable quantity") {
+		t.Fatalf("expected over-return error, got %v", err)
+	}
+
+	// Mismatched product must fail
+	if _, err := validateReturnQuantities([]struct {
+		LineID    int
+		ProductID int
+		Quantity  float64
+	}{
+		{LineID: 10, ProductID: 99, Quantity: 1},
+	}, allowed); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("expected product mismatch error, got %v", err)
+	}
+}
+
+func TestValidateReturnStatusTransition(t *testing.T) {
+	if err := validateReturnStatusTransition("pending", "approved"); err != nil {
+		t.Fatalf("expected pending -> approved to pass, got %v", err)
+	}
+	if err := validateReturnStatusTransition("pending", "rejected"); err != nil {
+		t.Fatalf("expected pending -> rejected to pass, got %v", err)
+	}
+	if err := validateReturnStatusTransition("pending", "draft"); err == nil {
+		t.Fatal("expected invalid target status to fail")
+	}
+	for _, terminal := range []string{"approved", "rejected"} {
+		if err := validateReturnStatusTransition(terminal, "approved"); err == nil {
+			t.Fatalf("expected transition from terminal status %s to fail", terminal)
+		}
+	}
+}

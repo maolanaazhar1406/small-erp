@@ -273,3 +273,69 @@ func (h *PaymentHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 	}
 	model.RespondSuccess(w, http.StatusOK, "Payment retrieved", payment)
 }
+
+// ---- Return Refund Handler ----
+
+type ReturnRefundHandler struct {
+	repo *repository.FinanceRepo
+}
+
+func NewReturnRefundHandler(db *pgxpool.Pool) *ReturnRefundHandler {
+	return &ReturnRefundHandler{repo: repository.NewFinanceRepo(db)}
+}
+
+func (h *ReturnRefundHandler) List(w http.ResponseWriter, r *http.Request) {
+	page, perPage := model.GetPaginationParams(r)
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	returnType := strings.TrimSpace(r.URL.Query().Get("return_type"))
+	refunds, total, err := h.repo.ListReturnRefunds(r.Context(), page, perPage, q, returnType)
+	if err != nil {
+		model.RespondError(w, http.StatusInternalServerError, "Failed to list return refunds")
+		return
+	}
+	model.RespondSuccessWithMeta(w, http.StatusOK, "Return refunds retrieved", refunds, &model.Meta{Page: page, PerPage: perPage, Total: total})
+}
+
+func (h *ReturnRefundHandler) Create(w http.ResponseWriter, r *http.Request) {
+	var req model.CreateReturnRefundRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		model.RespondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	var errs []model.FieldError
+	if req.ReturnType == "" {
+		errs = append(errs, model.FieldError{Field: "return_type", Message: "is required (purchase_return or sales_return)"})
+	}
+	if req.ReferenceID == 0 {
+		errs = append(errs, model.FieldError{Field: "reference_id", Message: "is required"})
+	}
+	if req.Amount <= 0 {
+		errs = append(errs, model.FieldError{Field: "amount", Message: "must be greater than 0"})
+	}
+	if req.RefundDate == "" {
+		errs = append(errs, model.FieldError{Field: "refund_date", Message: "is required"})
+	}
+	if len(errs) > 0 {
+		model.RespondValidationError(w, "Validation failed", errs)
+		return
+	}
+
+	userID := middleware.GetUserIDFromContext(r.Context())
+	rr, err := h.repo.CreateReturnRefund(r.Context(), req, userID)
+	if err != nil {
+		model.RespondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	model.RespondSuccess(w, http.StatusCreated, "Return refund processed", rr)
+}
+
+func (h *ReturnRefundHandler) GetByID(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	rr, err := h.repo.FindReturnRefundByID(r.Context(), id)
+	if err != nil {
+		model.RespondError(w, http.StatusNotFound, "Return refund not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Return refund retrieved", rr)
+}
