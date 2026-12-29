@@ -275,6 +275,20 @@ func (r *SalesRepo) Create(ctx context.Context, req model.CreateSalesOrderReques
 	return r.FindByID(ctx, soID)
 }
 
+func salesOrderItemsEqual(existing, next []model.CreateSalesOrderItemRequest) bool {
+	if len(existing) != len(next) {
+		return false
+	}
+	for i := range existing {
+		if existing[i].ProductID != next[i].ProductID ||
+			existing[i].Quantity != next[i].Quantity ||
+			existing[i].UnitPrice != next[i].UnitPrice {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *SalesRepo) Update(ctx context.Context, id int, req model.UpdateSalesOrderRequest) (*model.SalesOrder, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -321,35 +335,39 @@ func (r *SalesRepo) Update(ctx context.Context, id int, req model.UpdateSalesOrd
 		}
 	}
 
+	itemsChanged := false
+	rows, err := tx.Query(ctx,
+		`SELECT product_id, quantity, unit_price FROM sales_order_items WHERE so_id = $1 ORDER BY id`, id)
+	if err != nil {
+		return nil, err
+	}
+	var existingItems []model.CreateSalesOrderItemRequest
+	for rows.Next() {
+		var it model.CreateSalesOrderItemRequest
+		if err := rows.Scan(&it.ProductID, &it.Quantity, &it.UnitPrice); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		existingItems = append(existingItems, it)
+	}
+	rows.Close()
+
+	warehouseChanged := effectiveWarehouseID != currentWarehouseID
 	if len(req.Items) > 0 {
 		for _, item := range req.Items {
 			if item.UnitPrice < 0 {
 				return nil, fmt.Errorf("unit price for product %d cannot be negative", item.ProductID)
 			}
 		}
-		if err := validateAndLockSalesOrderStock(ctx, tx, effectiveWarehouseID, req.Items, id); err != nil {
-			return nil, err
-		}
-	} else if req.WarehouseID > 0 && req.WarehouseID != currentWarehouseID {
-		rows, err := tx.Query(ctx,
-			`SELECT product_id, quantity, unit_price FROM sales_order_items WHERE so_id = $1`, id)
-		if err != nil {
-			return nil, err
-		}
-		var existing []model.CreateSalesOrderItemRequest
-		for rows.Next() {
-			var it model.CreateSalesOrderItemRequest
-			if err := rows.Scan(&it.ProductID, &it.Quantity, &it.UnitPrice); err != nil {
-				rows.Close()
+		itemsChanged = !salesOrderItemsEqual(existingItems, req.Items)
+		if itemsChanged || warehouseChanged {
+			if err := validateAndLockSalesOrderStock(ctx, tx, effectiveWarehouseID, req.Items, id); err != nil {
 				return nil, err
 			}
-			existing = append(existing, it)
 		}
-		rows.Close()
-		if len(existing) > 0 {
-			if err := validateAndLockSalesOrderStock(ctx, tx, effectiveWarehouseID, existing, id); err != nil {
-				return nil, err
-			}
+	} else if warehouseChanged && len(existingItems) > 0 {
+		if err := validateAndLockSalesOrderStock(ctx, tx, effectiveWarehouseID, existingItems, id); err != nil {
+			return nil, err
 		}
 	}
 
@@ -386,7 +404,7 @@ func (r *SalesRepo) Update(ctx context.Context, id int, req model.UpdateSalesOrd
 	}
 
 	subtotal := currentSubtotal
-	if len(req.Items) > 0 {
+	if itemsChanged {
 		_, err = tx.Exec(ctx, `DELETE FROM sales_order_items WHERE so_id = $1`, id)
 		if err != nil {
 			return nil, err

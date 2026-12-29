@@ -46,3 +46,22 @@ func TestValidateSalesOrderStockTreatsMissingInventoryAsUnavailable(t *testing.T
 		t.Fatalf("expected missing inventory to be rejected, got %v", err)
 	}
 }
+
+func TestSalesOrderItemsEqualDetectsUnchangedVsChangedItems(t *testing.T) {
+	base := []model.CreateSalesOrderItemRequest{
+		{ProductID: 1, Quantity: 10, UnitPrice: 13000000},
+	}
+	same := []model.CreateSalesOrderItemRequest{
+		{ProductID: 1, Quantity: 10, UnitPrice: 13000000},
+	}
+	diffQty := []model.CreateSalesOrderItemRequest{
+		{ProductID: 1, Quantity: 11, UnitPrice: 13000000},
+	}
+
+	if !salesOrderItemsEqual(base, same) {
+		t.Fatal("expected identical items to be detected as equal")
+	}
+	if salesOrderItemsEqual(base, diffQty) {
+		t.Fatal("expected modified item quantity to be detected as changed")
+	}
+}

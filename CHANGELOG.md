@@ -14,6 +14,8 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
   - `PurchaseRepo` dan `SalesRepo` menghitung `subtotal`, `tax_amount`, dan `total_amount` berdasarkan tarif pajak yang dipilih atau tarif default aktif sesuai `order_date`.
   - `CreateGoodsReceipt` memposting Debit `1300` Inventory (`subtotal`), Debit `1400` Input Tax (`tax_amount`), dan Credit `2100` AP (`total_amount`).
   - `SalesRepo.UpdateStatus(..., "delivered")` memposting Debit `1200` AR (`total_amount`), Credit `4100` Sales Revenue (`subtotal`), dan Credit `2200` Output Tax (`tax_amount`). Kedua akun pajak otomatis masuk ke `BalanceSheetReport`.
+- **Fixed**
+  - `SalesRepo.Update` kini melewati validasi ulang stok dan penulisan ulang `sales_order_items` bila `warehouse_id` serta item tidak berubah (misalnya saat hanya menambahkan/mengubah pajak).
 - **Validation**
   - `go test ./... -count=1`, kompilasi `-tags=integration ./internal/repository`, dan `go build ./cmd/server` lulus.
 
