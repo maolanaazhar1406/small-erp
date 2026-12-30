@@ -241,6 +241,20 @@ func TestPaymentProcessing(t *testing.T) {
 		body, _ := io.ReadAll(resp.Body)
 		t.Fatalf("AP payment failed: status %d, body: %s", resp.StatusCode, string(body))
 	}
+	var payResult map[string]interface{}
+	json.NewDecoder(resp.Body).Decode(&payResult)
+	payData, _ := payResult["data"].(map[string]interface{})
+	payID := 0
+	if payData != nil {
+		payID = int(payData["id"].(float64))
+	}
+	if payID > 0 {
+		approveResp := authPatch(t, fmt.Sprintf("/api/v1/payments/%d/status", payID), map[string]string{"status": "approved"})
+		if approveResp.StatusCode != 200 {
+			body, _ := io.ReadAll(approveResp.Body)
+			t.Fatalf("AP payment approval failed: status %d, body: %s", approveResp.StatusCode, string(body))
+		}
+	}
 	t.Log("AP payment processed")
 
 	// Pay AR (reference_id = 1)
@@ -256,6 +270,19 @@ func TestPaymentProcessing(t *testing.T) {
 	if resp.StatusCode != 201 {
 		body, _ := io.ReadAll(resp.Body)
 		t.Fatalf("AR payment failed: status %d, body: %s", resp.StatusCode, string(body))
+	}
+	json.NewDecoder(resp.Body).Decode(&payResult)
+	payData, _ = payResult["data"].(map[string]interface{})
+	payID = 0
+	if payData != nil {
+		payID = int(payData["id"].(float64))
+	}
+	if payID > 0 {
+		approveResp := authPatch(t, fmt.Sprintf("/api/v1/payments/%d/status", payID), map[string]string{"status": "approved"})
+		if approveResp.StatusCode != 200 {
+			body, _ := io.ReadAll(approveResp.Body)
+			t.Fatalf("AR payment approval failed: status %d, body: %s", approveResp.StatusCode, string(body))
+		}
 	}
 	t.Log("AR payment processed")
 }

@@ -194,6 +194,7 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 			r.Post("/payments", middleware.RequirePermission("finance:create", paymentHandler.Create))
 			r.Get("/payments/{id}", middleware.RequirePermission("finance:read", paymentHandler.GetByID))
 			r.Put("/payments/{id}", middleware.RequirePermission("finance:update", paymentHandler.Update))
+			r.Patch("/payments/{id}/status", middleware.RequirePermission("finance:approve", paymentHandler.Approve))
 			r.Delete("/payments/{id}", middleware.RequirePermission("finance:delete", paymentHandler.Delete))
 
 			// Return Refunds

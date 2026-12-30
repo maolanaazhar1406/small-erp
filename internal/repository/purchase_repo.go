@@ -718,8 +718,12 @@ func (r *PurchaseRepo) DeleteGoodsReceipt(ctx context.Context, id int) error {
 	apErr := tx.QueryRow(ctx, `SELECT id, paid_amount, status FROM accounts_payable WHERE po_id = $1 FOR UPDATE`, poID).
 		Scan(&apID, &apPaid, &apStatus)
 	if apErr == nil {
-		if apPaid > 0 || apStatus != "unpaid" {
-			return fmt.Errorf("cannot delete goods receipt with existing payments")
+		var paymentCount int
+		if err = tx.QueryRow(ctx, `SELECT COUNT(*) FROM payments WHERE payment_type = 'payable' AND reference_id = $1`, apID).Scan(&paymentCount); err != nil {
+			return err
+		}
+		if apPaid > 0 || apStatus != "unpaid" || paymentCount > 0 {
+			return fmt.Errorf("cannot delete goods receipt with existing payment proof")
 		}
 	} else if !errors.Is(apErr, pgx.ErrNoRows) {
 		return apErr

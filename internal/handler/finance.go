@@ -366,6 +366,17 @@ func (h *PaymentHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	model.RespondSuccess(w, http.StatusOK, "Payment deleted", nil)
 }
 
+func (h *PaymentHandler) Approve(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	userID := middleware.GetUserIDFromContext(r.Context())
+	payment, err := h.repo.ApprovePayment(r.Context(), id, userID)
+	if err != nil {
+		respondRepoError(w, err, "Payment not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Payment approved", payment)
+}
+
 // ---- Return Refund Handler ----
 
 type ReturnRefundHandler struct {

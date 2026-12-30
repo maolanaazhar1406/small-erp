@@ -31,7 +31,7 @@ This Small ERP system addresses common business operations for small to medium e
 ### Authentication & Authorization
 - JWT-based authentication
 - Role-Based Access Control (RBAC) with 3 default roles: Admin, Manager, Staff
-- 40 granular permissions covering all modules (termasuk `purchases:delete`, `sales:delete`, `purchases:approve`, `sales:approve`, dan `audit:read`)
+- 41 granular permissions covering all modules (termasuk `purchases:delete`, `sales:delete`, `purchases:approve`, `sales:approve`, `finance:approve`, dan `audit:read`)
 - Secure password hashing with bcrypt
 
 ### Master Data Management
@@ -47,7 +47,7 @@ This Small ERP system addresses common business operations for small to medium e
   - Accounts Payable creation
   - Double-entry journal entries (Debit Inventory, Credit AP)
 - Duplicate receipt prevention
-- Goods receipt update terbatas (tanggal & catatan) serta delete dengan pembalikan stok, AP, dan jurnal
+- Goods receipt update terbatas (tanggal & catatan) serta delete dengan pembalikan stok, AP, dan jurnal (ditolak bila ada bukti pembayaran)
 - Retur pembelian dengan workflow approval (`pending` → `approved`/`rejected`) dan pengembalian dana terpisah
 
 ### Inventory Management
@@ -65,6 +65,7 @@ This Small ERP system addresses common business operations for small to medium e
   - Accounts Receivable creation
   - Double-entry journal entries (Debit AR, Credit Revenue + Debit COGS, Credit Inventory)
 - Retur penjualan dengan workflow approval dan pembalikan stok/AR/jurnal saat disetujui
+- Sales order yang memiliki transaksi/bukti pembayaran tidak dapat dihapus
 
 ### Finance & Accounting
 - Chart of Accounts (COA) management
@@ -73,8 +74,8 @@ This Small ERP system addresses common business operations for small to medium e
 - Payment processing (AP & AR) with:
   - Partial and full payment support
   - Automatic status updates
-  - Journal entry creation (Debit/Credit Cash/Bank)
-  - Update metadata pembayaran dan delete dengan pembalikan AP/AR serta jurnal
+  - Workflow approval pembayaran (`pending` → `approved`); jurnal/AP/AR baru diproses saat approved sehingga neraca hanya mencerminkan pembayaran yang sudah disetujui
+  - Pembayaran approved tidak dapat diubah/dihapus; pembayaran pending dapat diubah metadata atau dihapus
 - Audit log aktivitas mutasi API (dapat dibaca admin melalui `GET /api/v1/audit-logs`)
 
 ### Reporting
@@ -272,8 +273,9 @@ Authorization: Bearer <token>
 | PUT/DELETE | `/api/v1/journal-entries/{id}` | Update/Delete jurnal manual (jurnal sistem ditolak `409`) |
 | GET/POST | `/api/v1/opening-balance` | Opening balance / saldo awal |
 | PUT/DELETE | `/api/v1/opening-balance/{id}` | Update/Delete saldo awal |
-| GET/POST | `/api/v1/payments` | Payment processing |
-| PUT/DELETE | `/api/v1/payments/{id}` | Update metadata pembayaran / delete dengan reversal AP/AR & jurnal |
+| GET/POST | `/api/v1/payments` | Payment processing (status awal `pending`) |
+| PUT/DELETE | `/api/v1/payments/{id}` | Update metadata pembayaran pending / delete pembayaran pending |
+| PATCH | `/api/v1/payments/{id}/status` | Approve payment (`finance:approve`), menerapkan AP/AR + jurnal |
 | GET/POST | `/api/v1/return-refunds` | Return refunds |
 | PUT/DELETE | `/api/v1/return-refunds/{id}` | Update/Delete return refund dengan sinkronisasi jurnal & status refund |
 | GET | `/api/v1/accounts-payable` | Accounts Payable |

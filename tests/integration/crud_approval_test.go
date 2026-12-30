@@ -413,12 +413,7 @@ func TestSalesReturnApprovalAndCrud(t *testing.T) {
 func TestPaymentUpdateDelete(t *testing.T) {
 	poID, itemID := createConfirmedPO(t, 1, 20000)
 	grID := createGR(t, poID, itemID, 1)
-	defer func() {
-		resp := doDelete(t, fmt.Sprintf("/api/v1/goods-receipts/%d", grID))
-		if resp.StatusCode != 200 {
-			t.Errorf("cleanup GR failed: %d", resp.StatusCode)
-		}
-	}()
+
 	ap, ok := findAPByPO(t, poID)
 	if !ok {
 		t.Fatal("AP not found")
@@ -436,11 +431,16 @@ func TestPaymentUpdateDelete(t *testing.T) {
 	expectStatus(t, resp, 201, "create payment")
 	payment := responseData(t, resp)
 	paymentID := int(payment["id"].(float64))
-
-	ap, _ = findAPByPO(t, poID)
-	if ap["paid_amount"].(float64) != 5000 || ap["status"] != "partial" {
-		t.Fatalf("AP not updated after payment: %v", ap)
+	if payment["status"] != "pending" {
+		t.Fatalf("new payment should be pending, got %v", payment["status"])
 	}
+
+	// Pending payment must not affect AP or balance sheet source (journal not created).
+	ap, _ = findAPByPO(t, poID)
+	if ap["paid_amount"].(float64) != 0 || ap["status"] != "unpaid" {
+		t.Fatalf("pending payment should not affect AP: %v", ap)
+	}
+
 	newDate := "2025-02-02"
 	resp = doPut(t, fmt.Sprintf("/api/v1/payments/%d", paymentID), map[string]interface{}{
 		"payment_date":   newDate,
@@ -454,14 +454,59 @@ func TestPaymentUpdateDelete(t *testing.T) {
 		t.Fatalf("payment update unexpected: %v", updated)
 	}
 
-	resp = doDelete(t, fmt.Sprintf("/api/v1/payments/%d", paymentID))
-	expectStatus(t, resp, 200, "delete payment")
-	ap, _ = findAPByPO(t, poID)
-	if ap["paid_amount"].(float64) != 0 || ap["status"] != "unpaid" {
-		t.Fatalf("AP not reversed after payment delete: %v", ap)
+	// Approve payment: AP is updated and journal is created.
+	resp = doPatch(t, fmt.Sprintf("/api/v1/payments/%d/status", paymentID), map[string]string{"status": "approved"})
+	expectStatus(t, resp, 200, "approve payment")
+	approved := responseData(t, resp)
+	if approved["status"] != "approved" || approved["approved_by"] == nil || approved["approved_at"] == nil {
+		t.Fatalf("payment approval metadata missing: %v", approved)
 	}
-	resp = doGet(t, fmt.Sprintf("/api/v1/payments/%d", paymentID))
-	expectStatus(t, resp, 404, "deleted payment should not be found")
+	ap, _ = findAPByPO(t, poID)
+	if ap["paid_amount"].(float64) != 5000 || ap["status"] != "partial" {
+		t.Fatalf("AP not updated after approved payment: %v", ap)
+	}
+
+	// Approved payment cannot be updated or deleted.
+	resp = doPut(t, fmt.Sprintf("/api/v1/payments/%d", paymentID), map[string]interface{}{"notes": "x"})
+	expectStatus(t, resp, 409, "approved payment update blocked")
+	resp = doDelete(t, fmt.Sprintf("/api/v1/payments/%d", paymentID))
+	expectStatus(t, resp, 409, "approved payment delete blocked")
+
+	// Goods receipt cannot be deleted when there is approved payment proof.
+	resp = doDelete(t, fmt.Sprintf("/api/v1/goods-receipts/%d", grID))
+	expectStatus(t, resp, 409, "delete GR blocked by approved payment")
+	_ = grID
+}
+
+func TestGoodsReceiptDeleteBlockedByPendingPaymentProof(t *testing.T) {
+	poID, itemID := createConfirmedPO(t, 1, 15000)
+	grID := createGR(t, poID, itemID, 1)
+	ap, ok := findAPByPO(t, poID)
+	if !ok {
+		t.Fatal("AP not found")
+	}
+	apID := int(ap["id"].(float64))
+	resp := doPost(t, "/api/v1/payments", map[string]interface{}{
+		"payment_type":   "payable",
+		"reference_id":   apID,
+		"account_id":     2,
+		"amount":         1000,
+		"payment_date":   time.Now().Format("2006-01-02"),
+		"payment_method": "cash",
+		"notes":          "pending proof",
+	})
+	expectStatus(t, resp, 201, "create pending payment")
+	paymentID := int(responseData(t, resp)["id"].(float64))
+
+	// Pending payment is still payment proof, so GR must not be deletable.
+	resp = doDelete(t, fmt.Sprintf("/api/v1/goods-receipts/%d", grID))
+	expectStatus(t, resp, 409, "delete GR blocked by pending payment proof")
+
+	// Cleanup: delete pending payment, then GR can be deleted.
+	resp = doDelete(t, fmt.Sprintf("/api/v1/payments/%d", paymentID))
+	expectStatus(t, resp, 200, "delete pending payment")
+	resp = doDelete(t, fmt.Sprintf("/api/v1/goods-receipts/%d", grID))
+	expectStatus(t, resp, 200, "delete GR after pending payment removed")
 }
 
 func TestJournalEntryCrudAndSystemGeneratedGuard(t *testing.T) {
@@ -652,7 +697,10 @@ func TestReturnRefundCrudAndJournalSync(t *testing.T) {
 		"payment_date":   time.Now().Format("2006-01-02"),
 		"payment_method": "bank_transfer",
 	})
-	expectStatus(t, resp, 201, "settle AP for refund test")
+	expectStatus(t, resp, 201, "create AP settlement payment")
+	paymentID := int(responseData(t, resp)["id"].(float64))
+	resp = doPatch(t, fmt.Sprintf("/api/v1/payments/%d/status", paymentID), map[string]string{"status": "approved"})
+	expectStatus(t, resp, 200, "approve AP settlement payment")
 
 	resp = doPost(t, "/api/v1/purchase-returns", map[string]interface{}{
 		"po_id":        poID,

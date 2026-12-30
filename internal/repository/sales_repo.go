@@ -648,6 +648,16 @@ func (r *SalesRepo) DeleteSalesOrder(ctx context.Context, id int) error {
 	if linked > 0 {
 		return fmt.Errorf("cannot delete sales order with existing transactions")
 	}
+	var paymentCount int
+	if err = tx.QueryRow(ctx,
+		`SELECT COUNT(*) FROM payments p
+		 JOIN accounts_receivable ar ON ar.id = p.reference_id AND p.payment_type = 'receivable'
+		 WHERE ar.so_id = $1`, id).Scan(&paymentCount); err != nil {
+		return err
+	}
+	if paymentCount > 0 {
+		return fmt.Errorf("cannot delete sales order with existing payment proof")
+	}
 	if _, err = tx.Exec(ctx, `DELETE FROM sales_orders WHERE id = $1`, id); err != nil {
 		return err
 	}

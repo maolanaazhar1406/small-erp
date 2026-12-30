@@ -25,6 +25,19 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
   - Memperbaiki query update status retur yang memicu error tipe parameter PostgreSQL (`inconsistent types deduced for parameter $1`) dengan cast eksplisit.
   - Memperbaiki `CreateProduct` setelah migrasi multi-gudang yang sebelumnya gagal karena `ON CONFLICT (product_id)` tidak lagi sesuai constraint dan `warehouse_id` belum diisi.
   - Menghapus duplikasi route `POST /api/v1/auth/login` dan file migrasi lama `migrations/audit_logs.up.sql` yang tidak bernomor.
+
+### 2026-12-30 — Approval pembayaran, perlindungan hapus dokumen, dan neraca berbasis approval
+
+- **Added**
+  - Migration `000010_payment_approval.up.sql` & `.down.sql`: kolom `status`, `approved_by`, `approved_at` pada `payments` (default `pending`, data lama di-backfill menjadi `approved`), constraint status, serta permission `finance:approve` (admin & manager).
+  - Endpoint `PATCH /api/v1/payments/{id}/status` untuk approval pembayaran (`finance:approve`).
+- **Changed**
+  - `POST /api/v1/payments` kini membuat pembayaran berstatus `pending` dan **belum** mengubah `accounts_payable/accounts_receivable` atau membuat jurnal.
+  - Efek keuangan pembayaran (update AP/AR + jurnal `JE-PMT-*`) hanya diproses saat pembayaran di-approve; karena neraca membaca `journal_entries`, nilai pembayaran baru masuk neraca setelah approval.
+  - Pembayaran `approved` tidak dapat diubah/dihapus; pembayaran `pending` masih dapat diubah metadata atau dihapus.
+  - Goods receipt tidak dapat dihapus bila ada bukti pembayaran (pending maupun approved) pada AP terkait; sales order tidak dapat dihapus bila ada bukti pembayaran pada AR terkait.
+- **Validation**
+  - `go test ./... -count=1`, smoke test, integration test (termasuk skenario pending/approved payment dan blok hapus GR oleh bukti pembayaran) lulus.
 - **Validation**
   - `gofmt`, `go test ./... -count=1`, `go build ./cmd/server`, migration `up`/`down`/`up` pada database terisolasi, unit/integration repository (`REPORT_TEST_DATABASE_URL`, `SALES_TEST_DATABASE_URL`), smoke test, dan integration test API lulus.
 
