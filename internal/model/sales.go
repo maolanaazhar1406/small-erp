@@ -109,3 +109,10 @@ type CreateSalesReturnItemRequest struct {
 	ProductID        int     `json:"product_id"`
 	QuantityReturned float64 `json:"quantity_returned"`
 }
+
+type UpdateSalesReturnRequest struct {
+	WarehouseID int                            `json:"warehouse_id,omitempty"`
+	ReturnDate  string                         `json:"return_date,omitempty"`
+	Notes       *string                        `json:"notes,omitempty"`
+	Items       []CreateSalesReturnItemRequest `json:"items,omitempty"`
+}

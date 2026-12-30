@@ -54,7 +54,7 @@ func (h *FinanceHandler) CreateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	account, err := h.repo.CreateAccount(r.Context(), req)
 	if err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "")
 		return
 	}
 	model.RespondSuccess(w, http.StatusCreated, "Account created", account)
@@ -79,10 +79,19 @@ func (h *FinanceHandler) UpdateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	account, err := h.repo.UpdateAccount(r.Context(), id, req)
 	if err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Account not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusOK, "Account updated", account)
+}
+
+func (h *FinanceHandler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	if err := h.repo.DeleteAccount(r.Context(), id); err != nil {
+		respondRepoError(w, err, "Account not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Account deleted", nil)
 }
 
 // ---- Journal Entries ----
@@ -114,7 +123,7 @@ func (h *FinanceHandler) CreateJournalEntry(w http.ResponseWriter, r *http.Reque
 	userID := middleware.GetUserIDFromContext(r.Context())
 	entry, err := h.repo.CreateJournalEntry(r.Context(), req, userID)
 	if err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Account not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusCreated, "Journal entry created", entry)
@@ -128,6 +137,30 @@ func (h *FinanceHandler) GetJournalEntry(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	model.RespondSuccess(w, http.StatusOK, "Journal entry retrieved", entry)
+}
+
+func (h *FinanceHandler) UpdateJournalEntry(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	var req model.CreateJournalEntryRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		model.RespondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	entry, err := h.repo.UpdateJournalEntry(r.Context(), id, req)
+	if err != nil {
+		respondRepoError(w, err, "Journal entry not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Journal entry updated", entry)
+}
+
+func (h *FinanceHandler) DeleteJournalEntry(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	if err := h.repo.DeleteJournalEntry(r.Context(), id); err != nil {
+		respondRepoError(w, err, "Journal entry not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Journal entry deleted", nil)
 }
 
 // ---- Opening Balance ----
@@ -165,7 +198,7 @@ func (h *FinanceHandler) CreateOpeningBalance(w http.ResponseWriter, r *http.Req
 	userID := middleware.GetUserIDFromContext(r.Context())
 	result, err := h.repo.CreateOpeningBalance(r.Context(), req, userID)
 	if err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Account not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusCreated, "Saldo awal berhasil disimpan", result)
@@ -173,12 +206,47 @@ func (h *FinanceHandler) CreateOpeningBalance(w http.ResponseWriter, r *http.Req
 
 func (h *FinanceHandler) GetOpeningBalance(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
-	entry, err := h.repo.FindJournalEntryByID(r.Context(), id)
+	entry, err := h.repo.FindOpeningBalanceByID(r.Context(), id)
 	if err != nil {
 		model.RespondError(w, http.StatusNotFound, "Saldo awal tidak ditemukan")
 		return
 	}
 	model.RespondSuccess(w, http.StatusOK, "Saldo awal berhasil diambil", entry)
+}
+
+func (h *FinanceHandler) UpdateOpeningBalance(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	var req model.UpdateOpeningBalanceRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		model.RespondError(w, http.StatusBadRequest, "Request body tidak valid")
+		return
+	}
+	var errs []model.FieldError
+	if req.EntryDate == "" {
+		errs = append(errs, model.FieldError{Field: "entry_date", Message: "wajib diisi (format: YYYY-MM-DD)"})
+	}
+	if len(req.Lines) < 2 {
+		errs = append(errs, model.FieldError{Field: "lines", Message: "minimal 2 baris (misalnya: Cash debit, Owner Equity kredit)"})
+	}
+	if len(errs) > 0 {
+		model.RespondValidationError(w, "Validasi gagal", errs)
+		return
+	}
+	entry, err := h.repo.UpdateOpeningBalance(r.Context(), id, req)
+	if err != nil {
+		respondRepoError(w, err, "Saldo awal tidak ditemukan")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Saldo awal berhasil diperbarui", entry)
+}
+
+func (h *FinanceHandler) DeleteOpeningBalance(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	if err := h.repo.DeleteOpeningBalance(r.Context(), id); err != nil {
+		respondRepoError(w, err, "Saldo awal tidak ditemukan")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Saldo awal berhasil dihapus", nil)
 }
 
 // ---- AP / AR ----
@@ -258,7 +326,7 @@ func (h *PaymentHandler) Create(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r.Context())
 	payment, err := h.repo.CreatePayment(r.Context(), req, userID)
 	if err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Accounts payable/receivable not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusCreated, "Payment processed", payment)
@@ -272,6 +340,30 @@ func (h *PaymentHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	model.RespondSuccess(w, http.StatusOK, "Payment retrieved", payment)
+}
+
+func (h *PaymentHandler) Update(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	var req model.UpdatePaymentRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		model.RespondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	payment, err := h.repo.UpdatePayment(r.Context(), id, req)
+	if err != nil {
+		respondRepoError(w, err, "Payment not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Payment updated", payment)
+}
+
+func (h *PaymentHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	if err := h.repo.DeletePayment(r.Context(), id); err != nil {
+		respondRepoError(w, err, "Payment not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Payment deleted", nil)
 }
 
 // ---- Return Refund Handler ----
@@ -324,7 +416,7 @@ func (h *ReturnRefundHandler) Create(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r.Context())
 	rr, err := h.repo.CreateReturnRefund(r.Context(), req, userID)
 	if err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Return not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusCreated, "Return refund processed", rr)
@@ -338,4 +430,28 @@ func (h *ReturnRefundHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	model.RespondSuccess(w, http.StatusOK, "Return refund retrieved", rr)
+}
+
+func (h *ReturnRefundHandler) Update(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	var req model.UpdateReturnRefundRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		model.RespondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	rr, err := h.repo.UpdateReturnRefund(r.Context(), id, req)
+	if err != nil {
+		respondRepoError(w, err, "Return refund not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Return refund updated", rr)
+}
+
+func (h *ReturnRefundHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	if err := h.repo.DeleteReturnRefund(r.Context(), id); err != nil {
+		respondRepoError(w, err, "Return refund not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Return refund deleted", nil)
 }

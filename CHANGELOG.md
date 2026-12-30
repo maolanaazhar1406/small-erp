@@ -4,6 +4,30 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
 
 ## Unreleased
 
+### 2026-12-30 — Kelengkapan CRUD transaksi, approval retur, audit log, dan perbaikan integritas data
+
+- **Added**
+  - Migration `000009_add_audit_logs_and_rbac_gaps.up.sql` & `.down.sql`: tabel `audit_logs` (dengan index waktu & resource), permission `audit:read` (admin), `purchases:delete`, `sales:delete`, `purchases:approve`, dan `sales:approve` (admin & manager), serta backfill `journal_entries.reference_id` untuk pembayaran lama.
+  - Endpoint update/delete yang sebelumnya belum tersedia: `PUT/DELETE /api/v1/purchase-orders/{id}`, `PUT/DELETE /api/v1/goods-receipts/{id}`, `PUT/DELETE /api/v1/purchase-returns/{id}`, `PUT/DELETE /api/v1/sales-orders/{id}`, `PUT/DELETE /api/v1/sales-returns/{id}`, `PUT/DELETE /api/v1/accounts/{id}`, `PUT/DELETE /api/v1/journal-entries/{id}`, `PUT/DELETE /api/v1/opening-balance/{id}`, `PUT/DELETE /api/v1/payments/{id}`, dan `PUT/DELETE /api/v1/return-refunds/{id}`.
+  - Permission khusus approval retur: `PATCH /api/v1/purchase-returns/{id}/status` memakai `purchases:approve` dan `PATCH /api/v1/sales-returns/{id}/status` memakai `sales:approve`.
+  - Helper `nextDocumentNumber` dengan advisory lock transaksi untuk penomoran dokumen (`PO`, `SO`, `GR`, `PR`, `SR`, `JE`, `PMT`, `RFD`, `OB`) agar aman saat request bersamaan.
+  - Helper `respondRepoError` di handler untuk memetakan error repository menjadi `404` (not found), `409` (konflik status/data terkait), atau `400` (validasi).
+  - Integration test baru `tests/integration/crud_approval_test.go` yang menguji CRUD, reversal stok/AP/AR/jurnal, approval retur, permission baru, jurnal, saldo awal, COA, pembayaran, dan pengembalian dana; smoke test menambahkan pengecekan akses audit log.
+- **Changed**
+  - Update/delete dokumen dibatasi sesuai status: PO/SO hanya boleh diubah saat `draft` dan dihapus saat `draft`/`cancelled`; goods receipt hanya mengubah tanggal & catatan; retur hanya dapat diubah/dihapus saat `pending`; jurnal sistem (`goods_receipt`, `payment`, `purchase_return`, `sales_return`, `return_refund`, `opening_balance`) tidak dapat diubah/dihapus manual.
+  - Penghapusan goods receipt, pembayaran, pengembalian dana, saldo awal, dan jurnal membalik stok/AP/AR/jurnal dalam satu transaksi; approval retur hanya mengisi `approved_by`/`approved_at` saat `approved` (reject tidak mengisi metadata approval).
+  - Update pembayaran dibatasi pada metadata aman (`payment_date`, `payment_method`, `notes`) dan sinkron dengan tanggal jurnal; update goods receipt menyinkronkan `receipt_date` jurnal dan `due_date` AP; update retur menghitung ulang subtotal, pajak, dan validasi sisa kuantiti.
+  - `CreateJournalEntry` kini memvalidasi seluruh baris jurnal melalui `validateJournalLines` (minimal 2 baris, akun wajib, tidak negatif, debit/kredit tidak bersamaan, seimbang) sebelum transaksi.
+  - `DeleteAccount` berjalan dalam transaksi dan menolak penghapusan akun yang masih dipakai jurnal, pembayaran, refund, atau memiliki anak akun.
+  - `CreatePayment` membuat baris pembayaran terlebih dahulu lalu jurnal memakai `reference_id=payment.id`; pencarian jurnal lama tetap mendukung `entry_number`.
+  - `CreateProduct` kini transaksional dan menginisialisasi stok nol untuk setiap gudang dengan constraint `(product_id, warehouse_id)`.
+- **Fixed**
+  - Memperbaiki query update status retur yang memicu error tipe parameter PostgreSQL (`inconsistent types deduced for parameter $1`) dengan cast eksplisit.
+  - Memperbaiki `CreateProduct` setelah migrasi multi-gudang yang sebelumnya gagal karena `ON CONFLICT (product_id)` tidak lagi sesuai constraint dan `warehouse_id` belum diisi.
+  - Menghapus duplikasi route `POST /api/v1/auth/login` dan file migrasi lama `migrations/audit_logs.up.sql` yang tidak bernomor.
+- **Validation**
+  - `gofmt`, `go test ./... -count=1`, `go build ./cmd/server`, migration `up`/`down`/`up` pada database terisolasi, unit/integration repository (`REPORT_TEST_DATABASE_URL`, `SALES_TEST_DATABASE_URL`), smoke test, dan integration test API lulus.
+
 ### 2026-12-29 — Integrasi retur ke laporan keuangan & menu Pengembalian Dana Retur
 
 - **Added**

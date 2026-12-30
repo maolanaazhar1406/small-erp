@@ -2,9 +2,11 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/user/small-erp/internal/model"
 )
@@ -76,15 +78,6 @@ func validateGoodsReceiptItems(items []model.CreateGoodsReceiptItemRequest, poIt
 		totalReceivedAmount += item.QuantityReceived * poItem.UnitPrice
 	}
 	return totalReceivedAmount, nil
-}
-
-func (r *PurchaseRepo) generatePONumber(ctx context.Context) (string, error) {
-	var count int
-	err := r.db.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM purchase_orders`).Scan(&count)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("PO-%s-%04d", time.Now().Format("20060102"), count), nil
 }
 
 func (r *PurchaseRepo) List(ctx context.Context, page, perPage int, q, status string) ([]model.PurchaseOrder, int, error) {
@@ -186,7 +179,7 @@ func (r *PurchaseRepo) Create(ctx context.Context, req model.CreatePurchaseOrder
 		return nil, err
 	}
 
-	poNumber, err := r.generatePONumber(ctx)
+	poNumber, err := nextDocumentNumber(ctx, tx, "purchase_orders", "po_number", "PO", time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -363,16 +356,39 @@ func (r *PurchaseRepo) UpdateStatus(ctx context.Context, id int, status string) 
 	return err
 }
 
-// ---- Goods Receipt ----
-
-func (r *PurchaseRepo) generateGRNumber(ctx context.Context) (string, error) {
-	var count int
-	err := r.db.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM goods_receipts`).Scan(&count)
+func (r *PurchaseRepo) DeletePurchaseOrder(ctx context.Context, id int) error {
+	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
-	return fmt.Sprintf("GR-%s-%04d", time.Now().Format("20060102"), count), nil
+	defer tx.Rollback(ctx)
+
+	var status string
+	if err = tx.QueryRow(ctx, `SELECT status FROM purchase_orders WHERE id = $1 FOR UPDATE`, id).Scan(&status); err != nil {
+		return err
+	}
+	if status != "draft" && status != "cancelled" {
+		return fmt.Errorf("can only delete draft or cancelled purchase orders")
+	}
+
+	var linked int
+	if err = tx.QueryRow(ctx,
+		`SELECT (SELECT COUNT(*) FROM goods_receipts WHERE po_id = $1)
+		      + (SELECT COUNT(*) FROM purchase_returns WHERE po_id = $1)
+		      + (SELECT COUNT(*) FROM accounts_payable WHERE po_id = $1)`, id).Scan(&linked); err != nil {
+		return err
+	}
+	if linked > 0 {
+		return fmt.Errorf("cannot delete purchase order with existing transactions")
+	}
+
+	if _, err = tx.Exec(ctx, `DELETE FROM purchase_orders WHERE id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
+
+// ---- Goods Receipt ----
 
 func (r *PurchaseRepo) ListGoodsReceipts(ctx context.Context, page, perPage int, q string, warehouseID int) ([]model.GoodsReceipt, int, error) {
 	var total int
@@ -512,7 +528,7 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 	receivedSubtotal = roundMoney(receivedSubtotal)
 	receivedTax, receivedTotal := calculateTaxTotals(receivedSubtotal, poTaxRate)
 
-	grNumber, err := r.generateGRNumber(ctx)
+	grNumber, err := nextDocumentNumber(ctx, tx, "goods_receipts", "gr_number", "GR", time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -628,6 +644,139 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 	return r.FindGoodsReceiptByID(ctx, grID)
 }
 
+func (r *PurchaseRepo) UpdateGoodsReceipt(ctx context.Context, id int, req model.UpdateGoodsReceiptRequest) (*model.GoodsReceipt, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var receiptDate time.Time
+	var notes string
+	var poID int
+	err = tx.QueryRow(ctx, `SELECT receipt_date, COALESCE(notes, ''), po_id FROM goods_receipts WHERE id = $1 FOR UPDATE`, id).
+		Scan(&receiptDate, &notes, &poID)
+	if err != nil {
+		return nil, err
+	}
+
+	effectiveDate := receiptDate.Format("2006-01-02")
+	if req.ReceiptDate != "" {
+		effectiveDate = req.ReceiptDate
+	}
+	if req.Notes != nil {
+		notes = *req.Notes
+	}
+
+	if _, err = tx.Exec(ctx,
+		`UPDATE goods_receipts SET receipt_date = $1, notes = $2 WHERE id = $3`,
+		effectiveDate, notes, id); err != nil {
+		return nil, err
+	}
+	if effectiveDate != receiptDate.Format("2006-01-02") {
+		if _, err = tx.Exec(ctx,
+			`UPDATE journal_entries SET entry_date = $1 WHERE reference_type = 'goods_receipt' AND reference_id = $2`,
+			effectiveDate, id); err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx,
+			`UPDATE accounts_payable SET due_date = $1, updated_at = NOW() WHERE po_id = $2`,
+			effectiveDate, poID); err != nil {
+			return nil, err
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.FindGoodsReceiptByID(ctx, id)
+}
+
+func (r *PurchaseRepo) DeleteGoodsReceipt(ctx context.Context, id int) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var poID, warehouseID int
+	if err = tx.QueryRow(ctx, `SELECT po_id, warehouse_id FROM goods_receipts WHERE id = $1 FOR UPDATE`, id).
+		Scan(&poID, &warehouseID); err != nil {
+		return err
+	}
+
+	var returns int
+	if err = tx.QueryRow(ctx, `SELECT COUNT(*) FROM purchase_returns WHERE po_id = $1`, poID).Scan(&returns); err != nil {
+		return err
+	}
+	if returns > 0 {
+		return fmt.Errorf("cannot delete goods receipt with existing returns")
+	}
+
+	var apID int
+	var apPaid float64
+	var apStatus string
+	apErr := tx.QueryRow(ctx, `SELECT id, paid_amount, status FROM accounts_payable WHERE po_id = $1 FOR UPDATE`, poID).
+		Scan(&apID, &apPaid, &apStatus)
+	if apErr == nil {
+		if apPaid > 0 || apStatus != "unpaid" {
+			return fmt.Errorf("cannot delete goods receipt with existing payments")
+		}
+	} else if !errors.Is(apErr, pgx.ErrNoRows) {
+		return apErr
+	}
+
+	rows, err := tx.Query(ctx, `SELECT product_id, SUM(quantity_received) FROM goods_receipt_items WHERE gr_id = $1 GROUP BY product_id`, id)
+	if err != nil {
+		return err
+	}
+	type grLine struct {
+		ProductID int
+		Quantity  float64
+	}
+	var lines []grLine
+	for rows.Next() {
+		var l grLine
+		if err := rows.Scan(&l.ProductID, &l.Quantity); err != nil {
+			rows.Close()
+			return err
+		}
+		lines = append(lines, l)
+	}
+	rows.Close()
+
+	for _, l := range lines {
+		tag, err := tx.Exec(ctx,
+			`UPDATE inventory SET quantity = quantity - $1, last_updated = NOW()
+			 WHERE product_id = $2 AND warehouse_id = $3 AND quantity >= $1`,
+			l.Quantity, l.ProductID, warehouseID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("cannot delete goods receipt: insufficient stock to reverse inventory")
+		}
+	}
+
+	if _, err = tx.Exec(ctx, `DELETE FROM stock_movements WHERE reference_type = 'goods_receipt' AND reference_id = $1`, id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM journal_entries WHERE reference_type = 'goods_receipt' AND reference_id = $1`, id); err != nil {
+		return err
+	}
+	if apErr == nil {
+		if _, err = tx.Exec(ctx, `DELETE FROM accounts_payable WHERE id = $1`, apID); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM goods_receipts WHERE id = $1`, id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE purchase_orders SET status = 'confirmed', updated_at = NOW() WHERE id = $1`, poID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // ---- Purchase Return ----
 
 type returnableLine struct {
@@ -686,15 +835,6 @@ func validateReturnQuantities(items []struct {
 		subtotal += roundMoney(item.Quantity * ref.UnitPrice)
 	}
 	return roundMoney(subtotal), nil
-}
-
-func (r *PurchaseRepo) generatePRNumber(ctx context.Context) (string, error) {
-	var count int
-	err := r.db.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM purchase_returns`).Scan(&count)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("PR-%s-%04d", time.Now().Format("20060102"), count), nil
 }
 
 func (r *PurchaseRepo) ListPurchaseReturns(ctx context.Context, page, perPage int, q string, warehouseID int) ([]model.PurchaseReturn, int, error) {
@@ -858,7 +998,7 @@ func (r *PurchaseRepo) CreatePurchaseReturn(ctx context.Context, req model.Creat
 	}
 	taxAmount, totalAmount := calculateTaxTotals(subtotal, poTaxRate)
 
-	prNumber, err := r.generatePRNumber(ctx)
+	prNumber, err := nextDocumentNumber(ctx, tx, "purchase_returns", "pr_number", "PR", time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -887,6 +1027,134 @@ func (r *PurchaseRepo) CreatePurchaseReturn(ctx context.Context, req model.Creat
 		return nil, err
 	}
 	return r.FindPurchaseReturnByID(ctx, prID)
+}
+
+func (r *PurchaseRepo) UpdatePurchaseReturn(ctx context.Context, id int, req model.UpdatePurchaseReturnRequest) (*model.PurchaseReturn, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var status string
+	var poID, warehouseID int
+	var returnDate time.Time
+	var taxRate float64
+	var notes string
+	err = tx.QueryRow(ctx,
+		`SELECT status, po_id, warehouse_id, return_date, tax_rate, COALESCE(notes, '')
+		 FROM purchase_returns WHERE id = $1 FOR UPDATE`, id).
+		Scan(&status, &poID, &warehouseID, &returnDate, &taxRate, &notes)
+	if err != nil {
+		return nil, fmt.Errorf("purchase return not found: %w", err)
+	}
+	if status != "pending" {
+		return nil, fmt.Errorf("can only update purchase returns in pending status")
+	}
+
+	effectiveWarehouseID := warehouseID
+	if req.WarehouseID > 0 && req.WarehouseID != warehouseID {
+		var exists int
+		if err = tx.QueryRow(ctx, `SELECT 1 FROM warehouses WHERE id = $1`, req.WarehouseID).Scan(&exists); err != nil {
+			return nil, fmt.Errorf("warehouse not found")
+		}
+		effectiveWarehouseID = req.WarehouseID
+	}
+	effectiveDate := returnDate.Format("2006-01-02")
+	if req.ReturnDate != "" {
+		effectiveDate = req.ReturnDate
+	}
+	if req.Notes != nil {
+		notes = *req.Notes
+	}
+
+	subtotal := 0.0
+	if len(req.Items) > 0 {
+		rows, err := tx.Query(ctx,
+			`SELECT poi.id, poi.product_id, poi.unit_price,
+			        COALESCE((SELECT SUM(gri.quantity_received) FROM goods_receipt_items gri JOIN goods_receipts gr ON gr.id = gri.gr_id WHERE gr.po_id = $1 AND gri.po_item_id = poi.id), 0)
+			        - COALESCE((SELECT SUM(pri.quantity_returned) FROM purchase_return_items pri JOIN purchase_returns pr ON pr.id = pri.pr_id WHERE pr.po_id = $1 AND pr.id <> $2 AND pr.status IN ('pending', 'approved') AND pri.po_item_id = poi.id), 0) AS remaining
+			 FROM purchase_order_items poi
+			 WHERE poi.po_id = $1`, poID, id)
+		if err != nil {
+			return nil, err
+		}
+		allowed := make(map[int]returnableLine)
+		for rows.Next() {
+			var l returnableLine
+			if err := rows.Scan(&l.ItemID, &l.ProductID, &l.UnitPrice, &l.MaxReturnQty); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			allowed[l.ItemID] = l
+		}
+		rows.Close()
+
+		norm := make([]struct {
+			LineID    int
+			ProductID int
+			Quantity  float64
+		}, len(req.Items))
+		for i, it := range req.Items {
+			norm[i].LineID = it.POItemID
+			norm[i].ProductID = it.ProductID
+			norm[i].Quantity = it.QuantityReturned
+		}
+		subtotal, err = validateReturnQuantities(norm, allowed)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx, `DELETE FROM purchase_return_items WHERE pr_id = $1`, id); err != nil {
+			return nil, err
+		}
+		for _, item := range req.Items {
+			ref := allowed[item.POItemID]
+			lineTotal := roundMoney(item.QuantityReturned * ref.UnitPrice)
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO purchase_return_items (pr_id, po_item_id, product_id, quantity_returned, unit_price, total_price)
+				 VALUES ($1, $2, $3, $4, $5, $6)`,
+				id, item.POItemID, item.ProductID, item.QuantityReturned, ref.UnitPrice, lineTotal); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		if err = tx.QueryRow(ctx, `SELECT subtotal FROM purchase_returns WHERE id = $1`, id).Scan(&subtotal); err != nil {
+			return nil, err
+		}
+	}
+
+	taxAmount, totalAmount := calculateTaxTotals(subtotal, taxRate)
+	if _, err = tx.Exec(ctx,
+		`UPDATE purchase_returns
+		 SET warehouse_id = $1, return_date = $2, notes = $3, subtotal = $4, tax_amount = $5, total_amount = $6
+		 WHERE id = $7`,
+		effectiveWarehouseID, effectiveDate, notes, subtotal, taxAmount, totalAmount, id); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.FindPurchaseReturnByID(ctx, id)
+}
+
+func (r *PurchaseRepo) DeletePurchaseReturn(ctx context.Context, id int) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var status string
+	if err = tx.QueryRow(ctx, `SELECT status FROM purchase_returns WHERE id = $1 FOR UPDATE`, id).Scan(&status); err != nil {
+		return fmt.Errorf("purchase return not found: %w", err)
+	}
+	if status != "pending" {
+		return fmt.Errorf("can only delete pending purchase returns")
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM purchase_returns WHERE id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (r *PurchaseRepo) UpdatePurchaseReturnStatus(ctx context.Context, id int, status string, userID int) error {
@@ -1043,7 +1311,12 @@ func (r *PurchaseRepo) UpdatePurchaseReturnStatus(ctx context.Context, id int, s
 	}
 
 	if _, err = tx.Exec(ctx,
-		`UPDATE purchase_returns SET status = $1, approved_by = $2, approved_at = NOW(), refund_amount = $3, refund_status = $4 WHERE id = $5`,
+		`UPDATE purchase_returns
+		 SET status = $1::text,
+		     approved_by = CASE WHEN $1::text = 'approved' THEN $2::int ELSE NULL END,
+		     approved_at = CASE WHEN $1::text = 'approved' THEN NOW() ELSE NULL END,
+		     refund_amount = $3, refund_status = $4
+		 WHERE id = $5`,
 		status, userID, refundAmount, refundStatus, id); err != nil {
 		return err
 	}

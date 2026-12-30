@@ -100,6 +100,11 @@ type CreateGoodsReceiptItemRequest struct {
 	QuantityReceived float64 `json:"quantity_received"`
 }
 
+type UpdateGoodsReceiptRequest struct {
+	ReceiptDate string  `json:"receipt_date,omitempty"`
+	Notes       *string `json:"notes,omitempty"`
+}
+
 // ---- Purchase Return ----
 
 type PurchaseReturn struct {
@@ -150,4 +155,11 @@ type CreatePurchaseReturnItemRequest struct {
 	POItemID         int     `json:"po_item_id"`
 	ProductID        int     `json:"product_id"`
 	QuantityReturned float64 `json:"quantity_returned"`
+}
+
+type UpdatePurchaseReturnRequest struct {
+	WarehouseID int                               `json:"warehouse_id,omitempty"`
+	ReturnDate  string                            `json:"return_date,omitempty"`
+	Notes       *string                           `json:"notes,omitempty"`
+	Items       []CreatePurchaseReturnItemRequest `json:"items,omitempty"`
 }

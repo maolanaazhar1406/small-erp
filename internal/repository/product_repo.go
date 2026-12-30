@@ -211,8 +211,14 @@ func (r *ProductRepo) FindProductByID(ctx context.Context, id int) (*model.Produ
 }
 
 func (r *ProductRepo) CreateProduct(ctx context.Context, req model.CreateProductRequest) (*model.Product, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
 	var id int
-	err := r.db.QueryRow(ctx,
+	err = tx.QueryRow(ctx,
 		`INSERT INTO products (code, name, description, category_id, unit_id, price, cost, min_stock)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
 		req.Code, req.Name, req.Description, req.CategoryID, req.UnitID, req.Price, req.Cost, req.MinStock).Scan(&id)
@@ -220,12 +226,17 @@ func (r *ProductRepo) CreateProduct(ctx context.Context, req model.CreateProduct
 		return nil, fmt.Errorf("failed to create product: %w", err)
 	}
 
-	// Initialize inventory record
-	_, err = r.db.Exec(ctx, `INSERT INTO inventory (product_id, quantity) VALUES ($1, 0) ON CONFLICT (product_id) DO NOTHING`, id)
-	if err != nil {
+	// Initialize inventory records for every warehouse
+	if _, err = tx.Exec(ctx,
+		`INSERT INTO inventory (product_id, warehouse_id, quantity)
+		 SELECT $1, w.id, 0 FROM warehouses w
+		 ON CONFLICT (product_id, warehouse_id) DO NOTHING`, id); err != nil {
 		return nil, fmt.Errorf("failed to init inventory: %w", err)
 	}
 
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
 	return r.FindProductByID(ctx, id)
 }
 

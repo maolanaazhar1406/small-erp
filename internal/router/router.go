@@ -32,7 +32,6 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 		r.Post("/auth/login", authHandler.Login)
 
 		sessionHandler := handler.NewSessionHandler(db, cfg)
-		r.Post("/auth/login", authHandler.Login)
 		r.Post("/auth/refresh", sessionHandler.Refresh)
 		r.Post("/auth/logout", sessionHandler.Logout)
 
@@ -107,6 +106,7 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 			r.Post("/purchase-orders", middleware.RequirePermission("purchases:create", poHandler.Create))
 			r.Get("/purchase-orders/{id}", middleware.RequirePermission("purchases:read", poHandler.GetByID))
 			r.Put("/purchase-orders/{id}", middleware.RequirePermission("purchases:update", poHandler.Update))
+			r.Delete("/purchase-orders/{id}", middleware.RequirePermission("purchases:delete", poHandler.Delete))
 			r.Patch("/purchase-orders/{id}/status", middleware.RequirePermission("purchases:update", poHandler.UpdateStatus))
 
 			// Goods Receipt
@@ -114,13 +114,17 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 			r.Get("/goods-receipts", middleware.RequirePermission("purchases:read", grHandler.List))
 			r.Post("/goods-receipts", middleware.RequirePermission("purchases:create", grHandler.Create))
 			r.Get("/goods-receipts/{id}", middleware.RequirePermission("purchases:read", grHandler.GetByID))
+			r.Put("/goods-receipts/{id}", middleware.RequirePermission("purchases:update", grHandler.Update))
+			r.Delete("/goods-receipts/{id}", middleware.RequirePermission("purchases:delete", grHandler.Delete))
 
 			// Purchase Return
 			prHandler := handler.NewPurchaseReturnHandler(db)
 			r.Get("/purchase-returns", middleware.RequirePermission("purchases:read", prHandler.List))
 			r.Post("/purchase-returns", middleware.RequirePermission("purchases:create", prHandler.Create))
 			r.Get("/purchase-returns/{id}", middleware.RequirePermission("purchases:read", prHandler.GetByID))
-			r.Patch("/purchase-returns/{id}/status", middleware.RequirePermission("purchases:update", prHandler.UpdateStatus))
+			r.Put("/purchase-returns/{id}", middleware.RequirePermission("purchases:update", prHandler.Update))
+			r.Delete("/purchase-returns/{id}", middleware.RequirePermission("purchases:delete", prHandler.Delete))
+			r.Patch("/purchase-returns/{id}/status", middleware.RequirePermission("purchases:approve", prHandler.UpdateStatus))
 
 			// Warehouse management
 			warehouseHandler := handler.NewWarehouseHandler(db)
@@ -142,6 +146,7 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 			r.Post("/sales-orders", middleware.RequirePermission("sales:create", soHandler.Create))
 			r.Get("/sales-orders/{id}", middleware.RequirePermission("sales:read", soHandler.GetByID))
 			r.Put("/sales-orders/{id}", middleware.RequirePermission("sales:update", soHandler.Update))
+			r.Delete("/sales-orders/{id}", middleware.RequirePermission("sales:delete", soHandler.Delete))
 			r.Patch("/sales-orders/{id}/status", middleware.RequirePermission("sales:update", soHandler.UpdateStatus))
 
 			// Sales Return
@@ -149,7 +154,9 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 			r.Get("/sales-returns", middleware.RequirePermission("sales:read", srHandler.List))
 			r.Post("/sales-returns", middleware.RequirePermission("sales:create", srHandler.Create))
 			r.Get("/sales-returns/{id}", middleware.RequirePermission("sales:read", srHandler.GetByID))
-			r.Patch("/sales-returns/{id}/status", middleware.RequirePermission("sales:update", srHandler.UpdateStatus))
+			r.Put("/sales-returns/{id}", middleware.RequirePermission("sales:update", srHandler.Update))
+			r.Delete("/sales-returns/{id}", middleware.RequirePermission("sales:delete", srHandler.Delete))
+			r.Patch("/sales-returns/{id}/status", middleware.RequirePermission("sales:approve", srHandler.UpdateStatus))
 
 			// Tax rates (dynamic annual/period VAT configuration)
 			taxHandler := handler.NewTaxHandler(db)
@@ -165,28 +172,37 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 			r.Post("/accounts", middleware.RequirePermission("finance:create", financeHandler.CreateAccount))
 			r.Get("/accounts/{id}", middleware.RequirePermission("finance:read", financeHandler.GetAccount))
 			r.Put("/accounts/{id}", middleware.RequirePermission("finance:update", financeHandler.UpdateAccount))
+			r.Delete("/accounts/{id}", middleware.RequirePermission("finance:delete", financeHandler.DeleteAccount))
 
 			// Journal entries
 			r.Get("/journal-entries", middleware.RequirePermission("finance:read", financeHandler.ListJournalEntries))
 			r.Post("/journal-entries", middleware.RequirePermission("finance:create", financeHandler.CreateJournalEntry))
 			r.Get("/journal-entries/{id}", middleware.RequirePermission("finance:read", financeHandler.GetJournalEntry))
+			r.Put("/journal-entries/{id}", middleware.RequirePermission("finance:update", financeHandler.UpdateJournalEntry))
+			r.Delete("/journal-entries/{id}", middleware.RequirePermission("finance:delete", financeHandler.DeleteJournalEntry))
 
 			// Opening balance (saldo awal)
 			r.Get("/opening-balance", middleware.RequirePermission("finance:read", financeHandler.ListOpeningBalances))
 			r.Post("/opening-balance", middleware.RequirePermission("finance:create", financeHandler.CreateOpeningBalance))
 			r.Get("/opening-balance/{id}", middleware.RequirePermission("finance:read", financeHandler.GetOpeningBalance))
+			r.Put("/opening-balance/{id}", middleware.RequirePermission("finance:update", financeHandler.UpdateOpeningBalance))
+			r.Delete("/opening-balance/{id}", middleware.RequirePermission("finance:delete", financeHandler.DeleteOpeningBalance))
 
 			// Payments
 			paymentHandler := handler.NewPaymentHandler(db)
 			r.Get("/payments", middleware.RequirePermission("finance:read", paymentHandler.List))
 			r.Post("/payments", middleware.RequirePermission("finance:create", paymentHandler.Create))
 			r.Get("/payments/{id}", middleware.RequirePermission("finance:read", paymentHandler.GetByID))
+			r.Put("/payments/{id}", middleware.RequirePermission("finance:update", paymentHandler.Update))
+			r.Delete("/payments/{id}", middleware.RequirePermission("finance:delete", paymentHandler.Delete))
 
 			// Return Refunds
 			refundHandler := handler.NewReturnRefundHandler(db)
 			r.Get("/return-refunds", middleware.RequirePermission("finance:read", refundHandler.List))
 			r.Post("/return-refunds", middleware.RequirePermission("finance:create", refundHandler.Create))
 			r.Get("/return-refunds/{id}", middleware.RequirePermission("finance:read", refundHandler.GetByID))
+			r.Put("/return-refunds/{id}", middleware.RequirePermission("finance:update", refundHandler.Update))
+			r.Delete("/return-refunds/{id}", middleware.RequirePermission("finance:delete", refundHandler.Delete))
 
 			// Accounts Payable / Receivable
 			r.Get("/accounts-payable", middleware.RequirePermission("finance:read", financeHandler.ListAP))

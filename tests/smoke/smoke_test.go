@@ -144,6 +144,7 @@ func TestFullProcurementWorkflow(t *testing.T) {
 	// 3. Create Goods Receipt
 	grBody := map[string]interface{}{
 		"po_id":        poID,
+		"warehouse_id": 1,
 		"receipt_date": time.Now().Format("2006-01-02"),
 		"notes":        "Smoke test GR",
 		"items": []map[string]interface{}{
@@ -180,9 +181,10 @@ func TestFullSalesWorkflow(t *testing.T) {
 
 	// 1. Create Sales Order
 	soBody := map[string]interface{}{
-		"customer_id": 1,
-		"order_date":  time.Now().Format("2006-01-02"),
-		"notes":       "Smoke test SO",
+		"customer_id":  1,
+		"warehouse_id": 1,
+		"order_date":   time.Now().Format("2006-01-02"),
+		"notes":        "Smoke test SO",
 		"items": []map[string]interface{}{
 			{"product_id": 2, "quantity": 5, "unit_price": 250000},
 		},
@@ -292,8 +294,9 @@ func TestInsufficientStock(t *testing.T) {
 
 	// Try to sell more than available
 	soBody := map[string]interface{}{
-		"customer_id": 1,
-		"order_date":  time.Now().Format("2006-01-02"),
+		"customer_id":  1,
+		"warehouse_id": 1,
+		"order_date":   time.Now().Format("2006-01-02"),
 		"items": []map[string]interface{}{
 			{"product_id": 1, "quantity": 999999, "unit_price": 100},
 		},
@@ -340,6 +343,29 @@ func TestStaffPermissions(t *testing.T) {
 		t.Fatalf("staff should NOT be able to delete users, got %d", resp.StatusCode)
 	}
 	t.Log("Staff restricted access verified")
+}
+
+func TestAuditLogAccess(t *testing.T) {
+	if adminToken == "" {
+		adminToken = login(t, "admin", "admin123")
+	}
+	resp := authGet(t, "/api/v1/audit-logs?per_page=5")
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("admin should read audit logs: status %d, body: %s", resp.StatusCode, string(body))
+	}
+	staffToken := login(t, "staff", "staff123")
+	client := &http.Client{}
+	req, _ := http.NewRequest("GET", baseURL+"/api/v1/audit-logs", nil)
+	req.Header.Set("Authorization", "Bearer "+staffToken)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 403 {
+		t.Fatalf("staff should not read audit logs, got %d", resp.StatusCode)
+	}
+	t.Log("Audit log read permission verified")
 }
 
 // ---- Helper functions ----

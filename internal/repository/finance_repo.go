@@ -82,23 +82,45 @@ func (r *FinanceRepo) UpdateAccount(ctx context.Context, id int, req model.Updat
 	query += fmt.Sprintf(" WHERE id = $%d", argIdx)
 	args = append(args, id)
 
-	_, err := r.db.Exec(ctx, query, args...)
+	tag, err := r.db.Exec(ctx, query, args...)
 	if err != nil {
 		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, pgx.ErrNoRows
 	}
 	return r.FindAccountByID(ctx, id)
 }
 
-// ---- Journal Entries ----
-
-func (r *FinanceRepo) generateJENumber(ctx context.Context) (string, error) {
-	var count int
-	err := r.db.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM journal_entries`).Scan(&count)
+func (r *FinanceRepo) DeleteAccount(ctx context.Context, id int) error {
+	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
-	return fmt.Sprintf("JE-%s-%04d", time.Now().Format("20060102"), count), nil
+	defer tx.Rollback(ctx)
+
+	var exists int
+	if err := tx.QueryRow(ctx, `SELECT 1 FROM chart_of_accounts WHERE id = $1 FOR UPDATE`, id).Scan(&exists); err != nil {
+		return err
+	}
+	var used int
+	if err := tx.QueryRow(ctx,
+		`SELECT (SELECT COUNT(*) FROM journal_entry_lines WHERE account_id = $1)
+		      + (SELECT COUNT(*) FROM chart_of_accounts WHERE parent_id = $1)
+		      + (SELECT COUNT(*) FROM payments WHERE account_id = $1)
+		      + (SELECT COUNT(*) FROM return_refunds WHERE account_id = $1)`, id).Scan(&used); err != nil {
+		return err
+	}
+	if used > 0 {
+		return fmt.Errorf("cannot delete account with existing transactions")
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM chart_of_accounts WHERE id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
+
+// ---- Journal Entries ----
 
 func (r *FinanceRepo) ListJournalEntries(ctx context.Context, page, perPage int, q string) ([]model.JournalEntry, int, error) {
 	var total int
@@ -170,23 +192,20 @@ func (r *FinanceRepo) FindJournalEntryByID(ctx context.Context, id int) (*model.
 }
 
 func (r *FinanceRepo) CreateJournalEntry(ctx context.Context, req model.CreateJournalEntryRequest, userID int) (*model.JournalEntry, error) {
+	if err := validateJournalLines(req.Lines); err != nil {
+		return nil, err
+	}
+	if req.EntryDate == "" {
+		return nil, fmt.Errorf("entry_date is required")
+	}
+
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
 
-	// Validate: total debits must equal total credits
-	var totalDebit, totalCredit float64
-	for _, line := range req.Lines {
-		totalDebit += line.Debit
-		totalCredit += line.Credit
-	}
-	if fmt.Sprintf("%.2f", totalDebit) != fmt.Sprintf("%.2f", totalCredit) {
-		return nil, fmt.Errorf("journal entry is unbalanced: debits (%.2f) != credits (%.2f)", totalDebit, totalCredit)
-	}
-
-	jeNumber, err := r.generateJENumber(ctx)
+	jeNumber, err := nextDocumentNumber(ctx, tx, "journal_entries", "entry_number", "JE", time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -216,17 +235,96 @@ func (r *FinanceRepo) CreateJournalEntry(ctx context.Context, req model.CreateJo
 	return r.FindJournalEntryByID(ctx, jeID)
 }
 
-// ---- Opening Balance ----
-
-func (r *FinanceRepo) generateOBNumber(ctx context.Context) (string, error) {
-	var count int
-	err := r.db.QueryRow(ctx,
-		`SELECT COUNT(*) + 1 FROM journal_entries WHERE reference_type = 'opening_balance'`).Scan(&count)
-	if err != nil {
-		return "", err
+func validateJournalLines(lines []model.CreateJournalEntryLineRequest) error {
+	if len(lines) < 2 {
+		return fmt.Errorf("at least 2 journal lines are required")
 	}
-	return fmt.Sprintf("OB-%s-%04d", time.Now().Format("20060102"), count), nil
+	var totalDebit, totalCredit float64
+	for _, line := range lines {
+		if line.AccountID <= 0 {
+			return fmt.Errorf("account is required for every journal line")
+		}
+		if line.Debit < 0 || line.Credit < 0 {
+			return fmt.Errorf("debit and credit cannot be negative")
+		}
+		if line.Debit > 0 && line.Credit > 0 {
+			return fmt.Errorf("a journal line cannot have both debit and credit")
+		}
+		totalDebit += line.Debit
+		totalCredit += line.Credit
+	}
+	if fmt.Sprintf("%.2f", totalDebit) != fmt.Sprintf("%.2f", totalCredit) {
+		return fmt.Errorf("journal entry is unbalanced: debits (%.2f) != credits (%.2f)", totalDebit, totalCredit)
+	}
+	return nil
 }
+
+func (r *FinanceRepo) UpdateJournalEntry(ctx context.Context, id int, req model.CreateJournalEntryRequest) (*model.JournalEntry, error) {
+	if err := validateJournalLines(req.Lines); err != nil {
+		return nil, err
+	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var referenceType string
+	if err = tx.QueryRow(ctx,
+		`SELECT COALESCE(reference_type, '') FROM journal_entries WHERE id = $1 FOR UPDATE`, id).Scan(&referenceType); err != nil {
+		return nil, fmt.Errorf("journal entry not found: %w", err)
+	}
+	if referenceType != "" && referenceType != "manual" {
+		return nil, fmt.Errorf("cannot update system-generated journal entry")
+	}
+	if req.EntryDate == "" {
+		return nil, fmt.Errorf("entry_date is required")
+	}
+
+	if _, err = tx.Exec(ctx,
+		`UPDATE journal_entries SET entry_date = $1, description = $2, reference_type = $3, reference_id = $4 WHERE id = $5`,
+		req.EntryDate, req.Description, req.ReferenceType, req.ReferenceID, id); err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM journal_entry_lines WHERE journal_entry_id = $1`, id); err != nil {
+		return nil, err
+	}
+	for _, line := range req.Lines {
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description)
+			 VALUES ($1, $2, $3, $4, $5)`,
+			id, line.AccountID, line.Debit, line.Credit, line.Description); err != nil {
+			return nil, err
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.FindJournalEntryByID(ctx, id)
+}
+
+func (r *FinanceRepo) DeleteJournalEntry(ctx context.Context, id int) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var referenceType string
+	if err = tx.QueryRow(ctx,
+		`SELECT COALESCE(reference_type, '') FROM journal_entries WHERE id = $1 FOR UPDATE`, id).Scan(&referenceType); err != nil {
+		return fmt.Errorf("journal entry not found: %w", err)
+	}
+	if referenceType != "" && referenceType != "manual" {
+		return fmt.Errorf("cannot delete system-generated journal entry")
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM journal_entries WHERE id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// ---- Opening Balance ----
 
 func (r *FinanceRepo) CreateOpeningBalance(ctx context.Context, req model.CreateOpeningBalanceRequest, userID int) (*model.OpeningBalanceResponse, error) {
 	if len(req.Lines) == 0 {
@@ -257,7 +355,7 @@ func (r *FinanceRepo) CreateOpeningBalance(ctx context.Context, req model.Create
 	}
 	defer tx.Rollback(ctx)
 
-	obNumber, err := r.generateOBNumber(ctx)
+	obNumber, err := nextDocumentNumber(ctx, tx, "journal_entries", "entry_number", "OB", time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -343,6 +441,105 @@ func (r *FinanceRepo) ListOpeningBalances(ctx context.Context, page, perPage int
 	return list, total, nil
 }
 
+func (r *FinanceRepo) FindOpeningBalanceByID(ctx context.Context, id int) (*model.JournalEntry, error) {
+	var exists int
+	if err := r.db.QueryRow(ctx,
+		`SELECT 1 FROM journal_entries WHERE id = $1 AND reference_type = 'opening_balance'`, id).Scan(&exists); err != nil {
+		return nil, err
+	}
+	return r.FindJournalEntryByID(ctx, id)
+}
+
+func validateOpeningBalanceLines(lines []model.OpeningBalanceLine) (float64, float64, error) {
+	if len(lines) == 0 {
+		return 0, 0, fmt.Errorf("minimal 1 baris diperlukan")
+	}
+	var totalDebit, totalCredit float64
+	for _, l := range lines {
+		if l.AccountID <= 0 {
+			return 0, 0, fmt.Errorf("akun wajib dipilih untuk setiap baris")
+		}
+		if l.Debit < 0 || l.Credit < 0 {
+			return 0, 0, fmt.Errorf("nilai debit/kredit tidak boleh negatif")
+		}
+		if l.Debit > 0 && l.Credit > 0 {
+			return 0, 0, fmt.Errorf("setiap baris hanya boleh memiliki debit ATAU kredit, bukan keduanya")
+		}
+		totalDebit += l.Debit
+		totalCredit += l.Credit
+	}
+	if fmt.Sprintf("%.2f", totalDebit) != fmt.Sprintf("%.2f", totalCredit) {
+		return 0, 0, fmt.Errorf("saldo awal tidak seimbang: total debit (%.2f) != total kredit (%.2f)", totalDebit, totalCredit)
+	}
+	return totalDebit, totalCredit, nil
+}
+
+func (r *FinanceRepo) UpdateOpeningBalance(ctx context.Context, id int, req model.CreateOpeningBalanceRequest) (*model.JournalEntry, error) {
+	if req.EntryDate == "" {
+		return nil, fmt.Errorf("tanggal wajib diisi")
+	}
+	if _, _, err := validateOpeningBalanceLines(req.Lines); err != nil {
+		return nil, err
+	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var referenceType string
+	if err = tx.QueryRow(ctx, `SELECT COALESCE(reference_type, '') FROM journal_entries WHERE id = $1 FOR UPDATE`, id).Scan(&referenceType); err != nil {
+		return nil, fmt.Errorf("saldo awal tidak ditemukan: %w", err)
+	}
+	if referenceType != "opening_balance" {
+		return nil, fmt.Errorf("saldo awal tidak ditemukan")
+	}
+	desc := req.Description
+	if desc == "" {
+		desc = "Opening balance / Saldo awal"
+	}
+	if _, err = tx.Exec(ctx,
+		`UPDATE journal_entries SET entry_date = $1, description = $2 WHERE id = $3`,
+		req.EntryDate, desc, id); err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM journal_entry_lines WHERE journal_entry_id = $1`, id); err != nil {
+		return nil, err
+	}
+	for _, l := range req.Lines {
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description)
+			 VALUES ($1, $2, $3, $4, 'Saldo awal')`,
+			id, l.AccountID, l.Debit, l.Credit); err != nil {
+			return nil, err
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.FindJournalEntryByID(ctx, id)
+}
+
+func (r *FinanceRepo) DeleteOpeningBalance(ctx context.Context, id int) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var referenceType string
+	if err = tx.QueryRow(ctx, `SELECT COALESCE(reference_type, '') FROM journal_entries WHERE id = $1 FOR UPDATE`, id).Scan(&referenceType); err != nil {
+		return fmt.Errorf("saldo awal tidak ditemukan: %w", err)
+	}
+	if referenceType != "opening_balance" {
+		return fmt.Errorf("saldo awal tidak ditemukan")
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM journal_entries WHERE id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // ---- Accounts Payable ----
 
 func (r *FinanceRepo) ListAP(ctx context.Context, page, perPage int, q string) ([]model.AccountPayable, int, error) {
@@ -422,15 +619,6 @@ func (r *FinanceRepo) ListAR(ctx context.Context, page, perPage int, q string) (
 }
 
 // ---- Payments ----
-
-func (r *FinanceRepo) generatePaymentNumber(ctx context.Context) (string, error) {
-	var count int
-	err := r.db.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM payments`).Scan(&count)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("PMT-%s-%04d", time.Now().Format("20060102"), count), nil
-}
 
 func (r *FinanceRepo) ListPayments(ctx context.Context, page, perPage int, q string) ([]model.Payment, int, error) {
 	var total int
@@ -548,6 +736,10 @@ func resolvePaymentAccount(ctx context.Context, db interface {
 }
 
 func (r *FinanceRepo) CreatePayment(ctx context.Context, req model.CreatePaymentRequest, userID int) (*model.Payment, error) {
+	if req.PaymentType != "payable" && req.PaymentType != "receivable" {
+		return nil, fmt.Errorf("invalid payment type: must be 'payable' or 'receivable'")
+	}
+
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -559,15 +751,24 @@ func (r *FinanceRepo) CreatePayment(ctx context.Context, req model.CreatePayment
 		return nil, err
 	}
 
-	paymentNumber, err := r.generatePaymentNumber(ctx)
+	paymentNumber, err := nextDocumentNumber(ctx, tx, "payments", "payment_number", "PMT", time.Now())
 	if err != nil {
 		return nil, err
+	}
+
+	var pmtID int
+	err = tx.QueryRow(ctx,
+		`INSERT INTO payments (payment_number, payment_type, reference_id, account_id, amount, payment_date, payment_method, notes, created_by)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+		paymentNumber, req.PaymentType, req.ReferenceID, paymentAccountID, req.Amount, req.PaymentDate, req.PaymentMethod, req.Notes, userID).Scan(&pmtID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create payment: %w", err)
 	}
 
 	if req.PaymentType == "payable" {
 		// Update AP
 		var currentPaid, amount float64
-		err = tx.QueryRow(ctx, `SELECT amount, paid_amount FROM accounts_payable WHERE id = $1`, req.ReferenceID).Scan(&amount, &currentPaid)
+		err = tx.QueryRow(ctx, `SELECT amount, paid_amount FROM accounts_payable WHERE id = $1 FOR UPDATE`, req.ReferenceID).Scan(&amount, &currentPaid)
 		if err != nil {
 			return nil, fmt.Errorf("accounts payable not found: %w", err)
 		}
@@ -594,8 +795,8 @@ func (r *FinanceRepo) CreatePayment(ctx context.Context, req model.CreatePayment
 		jeNumber := fmt.Sprintf("JE-PMT-%s", paymentNumber)
 		err = tx.QueryRow(ctx,
 			`INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, reference_id, created_by)
-			 VALUES ($1, $2, $3, 'payment', 0, $4) RETURNING id`,
-			jeNumber, req.PaymentDate, fmt.Sprintf("Payment %s for AP", paymentNumber), userID).Scan(&jeID)
+			 VALUES ($1, $2, $3, 'payment', $4, $5) RETURNING id`,
+			jeNumber, req.PaymentDate, fmt.Sprintf("Payment %s for AP", paymentNumber), pmtID, userID).Scan(&jeID)
 		if err != nil {
 			return nil, err
 		}
@@ -617,7 +818,7 @@ func (r *FinanceRepo) CreatePayment(ctx context.Context, req model.CreatePayment
 	} else if req.PaymentType == "receivable" {
 		// Update AR
 		var currentPaid, amount float64
-		err = tx.QueryRow(ctx, `SELECT amount, paid_amount FROM accounts_receivable WHERE id = $1`, req.ReferenceID).Scan(&amount, &currentPaid)
+		err = tx.QueryRow(ctx, `SELECT amount, paid_amount FROM accounts_receivable WHERE id = $1 FOR UPDATE`, req.ReferenceID).Scan(&amount, &currentPaid)
 		if err != nil {
 			return nil, fmt.Errorf("accounts receivable not found: %w", err)
 		}
@@ -644,8 +845,8 @@ func (r *FinanceRepo) CreatePayment(ctx context.Context, req model.CreatePayment
 		jeNumber := fmt.Sprintf("JE-PMT-%s", paymentNumber)
 		err = tx.QueryRow(ctx,
 			`INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, reference_id, created_by)
-			 VALUES ($1, $2, $3, 'payment', 0, $4) RETURNING id`,
-			jeNumber, req.PaymentDate, fmt.Sprintf("Payment %s for AR", paymentNumber), userID).Scan(&jeID)
+			 VALUES ($1, $2, $3, 'payment', $4, $5) RETURNING id`,
+			jeNumber, req.PaymentDate, fmt.Sprintf("Payment %s for AR", paymentNumber), pmtID, userID).Scan(&jeID)
 		if err != nil {
 			return nil, err
 		}
@@ -664,23 +865,126 @@ func (r *FinanceRepo) CreatePayment(ctx context.Context, req model.CreatePayment
 			return nil, err
 		}
 
-	} else {
-		return nil, fmt.Errorf("invalid payment type: must be 'payable' or 'receivable'")
-	}
-
-	var pmtID int
-	err = tx.QueryRow(ctx,
-		`INSERT INTO payments (payment_number, payment_type, reference_id, account_id, amount, payment_date, payment_method, notes, created_by)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-		paymentNumber, req.PaymentType, req.ReferenceID, paymentAccountID, req.Amount, req.PaymentDate, req.PaymentMethod, req.Notes, userID).Scan(&pmtID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create payment: %w", err)
 	}
 
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return r.FindPaymentByID(ctx, pmtID)
+}
+
+func (r *FinanceRepo) UpdatePayment(ctx context.Context, id int, req model.UpdatePaymentRequest) (*model.Payment, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var paymentNumber, paymentMethod string
+	var paymentDate time.Time
+	if err = tx.QueryRow(ctx,
+		`SELECT payment_number, payment_date, COALESCE(payment_method, 'cash') FROM payments WHERE id = $1 FOR UPDATE`, id).
+		Scan(&paymentNumber, &paymentDate, &paymentMethod); err != nil {
+		return nil, err
+	}
+	effectiveDate := paymentDate.Format("2006-01-02")
+	if req.PaymentDate != "" {
+		effectiveDate = req.PaymentDate
+	}
+	if req.PaymentMethod != "" {
+		paymentMethod = req.PaymentMethod
+	}
+	if _, err = tx.Exec(ctx,
+		`UPDATE payments SET payment_date = $1, payment_method = $2, notes = COALESCE($3, notes) WHERE id = $4`,
+		effectiveDate, paymentMethod, req.Notes, id); err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(ctx,
+		`UPDATE journal_entries SET entry_date = $1
+		 WHERE reference_type = 'payment' AND (reference_id = $2 OR (reference_id = 0 AND entry_number = $3))`,
+		effectiveDate, id, "JE-PMT-"+paymentNumber); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.FindPaymentByID(ctx, id)
+}
+
+func (r *FinanceRepo) DeletePayment(ctx context.Context, id int) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var paymentType, paymentNumber string
+	var referenceID int
+	var amount float64
+	if err = tx.QueryRow(ctx,
+		`SELECT payment_type, reference_id, amount, payment_number FROM payments WHERE id = $1 FOR UPDATE`, id).
+		Scan(&paymentType, &referenceID, &amount, &paymentNumber); err != nil {
+		return err
+	}
+
+	if paymentType == "payable" {
+		var paid, total float64
+		if err = tx.QueryRow(ctx,
+			`SELECT paid_amount, amount FROM accounts_payable WHERE id = $1 FOR UPDATE`, referenceID).
+			Scan(&paid, &total); err != nil {
+			return fmt.Errorf("accounts payable not found: %w", err)
+		}
+		newPaid := roundMoney(paid - amount)
+		if newPaid < 0 {
+			return fmt.Errorf("cannot delete payment: amount already settled")
+		}
+		status := "unpaid"
+		if newPaid > 0 {
+			status = "partial"
+			if newPaid == roundMoney(total) {
+				status = "paid"
+			}
+		}
+		if _, err = tx.Exec(ctx,
+			`UPDATE accounts_payable SET paid_amount = $1, status = $2, updated_at = NOW() WHERE id = $3`,
+			newPaid, status, referenceID); err != nil {
+			return err
+		}
+	} else {
+		var paid, total float64
+		if err = tx.QueryRow(ctx,
+			`SELECT paid_amount, amount FROM accounts_receivable WHERE id = $1 FOR UPDATE`, referenceID).
+			Scan(&paid, &total); err != nil {
+			return fmt.Errorf("accounts receivable not found: %w", err)
+		}
+		newPaid := roundMoney(paid - amount)
+		if newPaid < 0 {
+			return fmt.Errorf("cannot delete payment: amount already settled")
+		}
+		status := "unpaid"
+		if newPaid > 0 {
+			status = "partial"
+			if newPaid == roundMoney(total) {
+				status = "paid"
+			}
+		}
+		if _, err = tx.Exec(ctx,
+			`UPDATE accounts_receivable SET paid_amount = $1, status = $2, updated_at = NOW() WHERE id = $3`,
+			newPaid, status, referenceID); err != nil {
+			return err
+		}
+	}
+
+	if _, err = tx.Exec(ctx,
+		`DELETE FROM journal_entries
+		 WHERE reference_type = 'payment' AND (reference_id = $1 OR (reference_id = 0 AND entry_number = $2))`,
+		id, "JE-PMT-"+paymentNumber); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM payments WHERE id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // ---- Return Refunds ----
@@ -705,15 +1009,6 @@ func validateReturnRefund(returnStatus string, refundableAmount, refundedAmount,
 		status = "paid"
 	}
 	return newRefunded, status, nil
-}
-
-func (r *FinanceRepo) generateRefundNumber(ctx context.Context) (string, error) {
-	var count int
-	err := r.db.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM return_refunds`).Scan(&count)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("RFD-%s-%04d", time.Now().Format("20060102"), count), nil
 }
 
 func (r *FinanceRepo) ListReturnRefunds(ctx context.Context, page, perPage int, q, returnType string) ([]model.ReturnRefund, int, error) {
@@ -815,7 +1110,7 @@ func (r *FinanceRepo) CreateReturnRefund(ctx context.Context, req model.CreateRe
 		return nil, err
 	}
 
-	refundNumber, err := r.generateRefundNumber(ctx)
+	refundNumber, err := nextDocumentNumber(ctx, tx, "return_refunds", "refund_number", "RFD", time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -923,4 +1218,223 @@ func (r *FinanceRepo) CreateReturnRefund(ctx context.Context, req model.CreateRe
 		return nil, err
 	}
 	return r.FindReturnRefundByID(ctx, rrID)
+}
+
+func (r *FinanceRepo) UpdateReturnRefund(ctx context.Context, id int, req model.UpdateReturnRefundRequest) (*model.ReturnRefund, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var returnType, refundNumber, oldMethod, oldNotes string
+	var referenceID, oldAccountID int
+	var oldAmount float64
+	var oldDate time.Time
+	err = tx.QueryRow(ctx,
+		`SELECT return_type, reference_id, account_id, amount, refund_date, COALESCE(refund_method, 'bank_transfer'),
+		        COALESCE(notes, ''), refund_number
+		 FROM return_refunds WHERE id = $1 FOR UPDATE`, id).
+		Scan(&returnType, &referenceID, &oldAccountID, &oldAmount, &oldDate, &oldMethod, &oldNotes, &refundNumber)
+	if err != nil {
+		return nil, fmt.Errorf("return refund not found: %w", err)
+	}
+
+	accountID := oldAccountID
+	accountName := ""
+	if req.AccountID != nil && *req.AccountID > 0 {
+		accountID, accountName, err = resolvePaymentAccount(ctx, tx, req.AccountID, oldMethod)
+		if err != nil {
+			return nil, err
+		}
+	} else if err = tx.QueryRow(ctx, `SELECT name FROM chart_of_accounts WHERE id = $1`, accountID).Scan(&accountName); err != nil {
+		return nil, err
+	}
+
+	amount := oldAmount
+	if req.Amount > 0 {
+		amount = req.Amount
+	}
+	effectiveDate := oldDate.Format("2006-01-02")
+	if req.RefundDate != "" {
+		effectiveDate = req.RefundDate
+	}
+	method := oldMethod
+	if req.RefundMethod != "" {
+		method = req.RefundMethod
+	}
+	notes := oldNotes
+	if req.Notes != nil {
+		notes = *req.Notes
+	}
+
+	var retStatus, returnNumber string
+	var refundable, refunded float64
+	if returnType == "purchase_return" {
+		err = tx.QueryRow(ctx,
+			`SELECT status, pr_number, refund_amount, refunded_amount FROM purchase_returns WHERE id = $1 FOR UPDATE`,
+			referenceID).Scan(&retStatus, &returnNumber, &refundable, &refunded)
+	} else {
+		err = tx.QueryRow(ctx,
+			`SELECT status, sr_number, refund_amount, refunded_amount FROM sales_returns WHERE id = $1 FOR UPDATE`,
+			referenceID).Scan(&retStatus, &returnNumber, &refundable, &refunded)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("return not found: %w", err)
+	}
+	if retStatus != "approved" {
+		return nil, fmt.Errorf("return must be approved before updating refund (current status: %s)", retStatus)
+	}
+	available := roundMoney(refundable - (refunded - oldAmount))
+	if amount > available {
+		return nil, fmt.Errorf("refund amount (%.2f) exceeds remaining refundable balance (%.2f)", amount, available)
+	}
+	newRefunded := roundMoney(refunded - oldAmount + amount)
+	newStatus := "partial"
+	if newRefunded >= refundable {
+		newStatus = "paid"
+	}
+	if returnType == "purchase_return" {
+		if _, err = tx.Exec(ctx,
+			`UPDATE purchase_returns SET refunded_amount = $1, refund_status = $2 WHERE id = $3`,
+			newRefunded, newStatus, referenceID); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err = tx.Exec(ctx,
+			`UPDATE sales_returns SET refunded_amount = $1, refund_status = $2 WHERE id = $3`,
+			newRefunded, newStatus, referenceID); err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err = tx.Exec(ctx,
+		`UPDATE return_refunds SET account_id = $1, amount = $2, refund_date = $3, refund_method = $4, notes = $5 WHERE id = $6`,
+		accountID, amount, effectiveDate, method, notes, id); err != nil {
+		return nil, err
+	}
+
+	var jeID int
+	if err = tx.QueryRow(ctx,
+		`SELECT id FROM journal_entries WHERE reference_type = 'return_refund' AND entry_number = $1`,
+		"JE-RFD-"+refundNumber).Scan(&jeID); err != nil {
+		return nil, fmt.Errorf("refund journal entry not found: %w", err)
+	}
+	description := fmt.Sprintf("Refund received for %s", returnNumber)
+	if returnType == "sales_return" {
+		description = fmt.Sprintf("Refund paid for %s", returnNumber)
+	}
+	if _, err = tx.Exec(ctx,
+		`UPDATE journal_entries SET entry_date = $1, description = $2, reference_id = $3 WHERE id = $4`,
+		effectiveDate, description, referenceID, jeID); err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM journal_entry_lines WHERE journal_entry_id = $1`, jeID); err != nil {
+		return nil, err
+	}
+	if returnType == "purchase_return" {
+		var recAccID int
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1210'`).Scan(&recAccID); err != nil {
+			return nil, fmt.Errorf("purchase return receivable account (1210) not found: %w", err)
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, $4)`,
+			jeID, accountID, amount, fmt.Sprintf("Refund received via %s", accountName)); err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, 'Purchase return receivable settled')`,
+			jeID, recAccID, amount); err != nil {
+			return nil, err
+		}
+	} else {
+		var payAccID int
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '2110'`).Scan(&payAccID); err != nil {
+			return nil, fmt.Errorf("sales return payable account (2110) not found: %w", err)
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, $3, 0, 'Sales return payable settled')`,
+			jeID, payAccID, amount); err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1, $2, 0, $3, $4)`,
+			jeID, accountID, amount, fmt.Sprintf("Refund paid via %s", accountName)); err != nil {
+			return nil, err
+		}
+	}
+
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.FindReturnRefundByID(ctx, id)
+}
+
+func (r *FinanceRepo) DeleteReturnRefund(ctx context.Context, id int) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var returnType, refundNumber string
+	var referenceID int
+	var amount float64
+	if err = tx.QueryRow(ctx,
+		`SELECT return_type, reference_id, amount, refund_number FROM return_refunds WHERE id = $1 FOR UPDATE`, id).
+		Scan(&returnType, &referenceID, &amount, &refundNumber); err != nil {
+		return err
+	}
+
+	var retStatus string
+	var refundable, refunded float64
+	if returnType == "purchase_return" {
+		err = tx.QueryRow(ctx,
+			`SELECT status, refund_amount, refunded_amount FROM purchase_returns WHERE id = $1 FOR UPDATE`,
+			referenceID).Scan(&retStatus, &refundable, &refunded)
+	} else {
+		err = tx.QueryRow(ctx,
+			`SELECT status, refund_amount, refunded_amount FROM sales_returns WHERE id = $1 FOR UPDATE`,
+			referenceID).Scan(&retStatus, &refundable, &refunded)
+	}
+	if err != nil {
+		return fmt.Errorf("return not found: %w", err)
+	}
+	if retStatus != "approved" {
+		return fmt.Errorf("return must be approved before deleting refund (current status: %s)", retStatus)
+	}
+	newRefunded := roundMoney(refunded - amount)
+	if newRefunded < 0 {
+		newRefunded = 0
+	}
+	newStatus := "unpaid"
+	if newRefunded > 0 {
+		newStatus = "partial"
+		if newRefunded >= refundable {
+			newStatus = "paid"
+		}
+	}
+	if returnType == "purchase_return" {
+		if _, err = tx.Exec(ctx,
+			`UPDATE purchase_returns SET refunded_amount = $1, refund_status = $2 WHERE id = $3`,
+			newRefunded, newStatus, referenceID); err != nil {
+			return err
+		}
+	} else {
+		if _, err = tx.Exec(ctx,
+			`UPDATE sales_returns SET refunded_amount = $1, refund_status = $2 WHERE id = $3`,
+			newRefunded, newStatus, referenceID); err != nil {
+			return err
+		}
+	}
+
+	if _, err = tx.Exec(ctx,
+		`DELETE FROM journal_entries WHERE reference_type = 'return_refund' AND entry_number = $1`,
+		"JE-RFD-"+refundNumber); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM return_refunds WHERE id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

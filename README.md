@@ -31,7 +31,7 @@ This Small ERP system addresses common business operations for small to medium e
 ### Authentication & Authorization
 - JWT-based authentication
 - Role-Based Access Control (RBAC) with 3 default roles: Admin, Manager, Staff
-- 32 granular permissions covering all modules
+- 40 granular permissions covering all modules (termasuk `purchases:delete`, `sales:delete`, `purchases:approve`, `sales:approve`, dan `audit:read`)
 - Secure password hashing with bcrypt
 
 ### Master Data Management
@@ -47,11 +47,14 @@ This Small ERP system addresses common business operations for small to medium e
   - Accounts Payable creation
   - Double-entry journal entries (Debit Inventory, Credit AP)
 - Duplicate receipt prevention
+- Goods receipt update terbatas (tanggal & catatan) serta delete dengan pembalikan stok, AP, dan jurnal
+- Retur pembelian dengan workflow approval (`pending` → `approved`/`rejected`) dan pengembalian dana terpisah
 
 ### Inventory Management
 - Real-time stock balance tracking
 - Stock movement history with reference tracking
 - Stock adjustments with audit trail
+- Inisialisasi stok per gudang otomatis saat produk baru dibuat
 - Insufficient stock validation
 
 ### Sales Module
@@ -61,6 +64,7 @@ This Small ERP system addresses common business operations for small to medium e
   - Inventory deduction (with stock validation)
   - Accounts Receivable creation
   - Double-entry journal entries (Debit AR, Credit Revenue + Debit COGS, Credit Inventory)
+- Retur penjualan dengan workflow approval dan pembalikan stok/AR/jurnal saat disetujui
 
 ### Finance & Accounting
 - Chart of Accounts (COA) management
@@ -69,7 +73,9 @@ This Small ERP system addresses common business operations for small to medium e
 - Payment processing (AP & AR) with:
   - Partial and full payment support
   - Automatic status updates
-  - Journal entry creation (Debit/Credit Cash)
+  - Journal entry creation (Debit/Credit Cash/Bank)
+  - Update metadata pembayaran dan delete dengan pembalikan AP/AR serta jurnal
+- Audit log aktivitas mutasi API (dapat dibaca admin melalui `GET /api/v1/audit-logs`)
 
 ### Reporting
 - Sales report (by date range)
@@ -241,23 +247,38 @@ Authorization: Bearer <token>
 | GET/POST | `/api/v1/suppliers` | List/Create suppliers |
 | **Procurement** | | |
 | GET/POST | `/api/v1/purchase-orders` | List/Create POs |
-| GET/PUT | `/api/v1/purchase-orders/{id}` | Get/Update PO |
+| GET/PUT/DELETE | `/api/v1/purchase-orders/{id}` | Get/Update/Delete PO (delete: `draft`/`cancelled`) |
 | PATCH | `/api/v1/purchase-orders/{id}/status` | Update PO status |
 | GET/POST | `/api/v1/goods-receipts` | List/Create goods receipts |
+| GET/PUT/DELETE | `/api/v1/goods-receipts/{id}` | Get/Update metadata/Delete goods receipt (dengan reversal stok, AP, jurnal) |
+| GET/POST | `/api/v1/purchase-returns` | List/Create purchase returns |
+| GET/PUT/DELETE | `/api/v1/purchase-returns/{id}` | Get/Update/Delete pending purchase return |
+| PATCH | `/api/v1/purchase-returns/{id}/status` | Approve/reject purchase return (`purchases:approve`) |
 | **Inventory** | | |
 | GET | `/api/v1/inventory` | Stock balances with `available_quantity` after draft/confirmed SO reservations |
 | GET | `/api/v1/inventory/movements` | Stock movement history |
 | POST | `/api/v1/inventory/adjustments` | Create stock adjustment |
 | **Sales** | | |
 | GET/POST | `/api/v1/sales-orders` | List/Create SOs |
-| GET/PUT | `/api/v1/sales-orders/{id}` | Get/Update SO |
+| GET/PUT/DELETE | `/api/v1/sales-orders/{id}` | Get/Update/Delete SO (delete: `draft`/`cancelled`) |
 | PATCH | `/api/v1/sales-orders/{id}/status` | Update SO status |
+| GET/POST | `/api/v1/sales-returns` | List/Create sales returns |
+| GET/PUT/DELETE | `/api/v1/sales-returns/{id}` | Get/Update/Delete pending sales return |
+| PATCH | `/api/v1/sales-returns/{id}/status` | Approve/reject sales return (`sales:approve`) |
 | **Finance** | | |
 | GET/POST | `/api/v1/accounts` | Chart of Accounts |
-| GET/POST | `/api/v1/journal-entries` | Journal entries |
+| PUT/DELETE | `/api/v1/accounts/{id}` | Update account / delete akun yang belum dipakai |
+| GET/POST | `/api/v1/journal-entries` | Manual journal entries |
+| PUT/DELETE | `/api/v1/journal-entries/{id}` | Update/Delete jurnal manual (jurnal sistem ditolak `409`) |
+| GET/POST | `/api/v1/opening-balance` | Opening balance / saldo awal |
+| PUT/DELETE | `/api/v1/opening-balance/{id}` | Update/Delete saldo awal |
 | GET/POST | `/api/v1/payments` | Payment processing |
+| PUT/DELETE | `/api/v1/payments/{id}` | Update metadata pembayaran / delete dengan reversal AP/AR & jurnal |
+| GET/POST | `/api/v1/return-refunds` | Return refunds |
+| PUT/DELETE | `/api/v1/return-refunds/{id}` | Update/Delete return refund dengan sinkronisasi jurnal & status refund |
 | GET | `/api/v1/accounts-payable` | Accounts Payable |
 | GET | `/api/v1/accounts-receivable` | Accounts Receivable |
+| GET | `/api/v1/audit-logs` | Audit log aktivitas mutasi (`audit:read`, admin) |
 | **Reports** | | |
 | GET | `/api/v1/reports/sales` | Sales report |
 | GET | `/api/v1/reports/purchases` | Purchase report |
@@ -301,6 +322,7 @@ curl -X POST http://localhost:8080/api/v1/goods-receipts \
   -H "Content-Type: application/json" \
   -d '{
     "po_id": 1,
+    "warehouse_id": 1,
     "receipt_date": "2024-01-16",
     "items": [
       {"po_item_id": 1, "product_id": 1, "quantity_received": 10}
@@ -347,9 +369,10 @@ go test ./tests/smoke/... -v -tags=smoke -count=1
 - Full procurement workflow (PO → GR → Inventory → AP)
 - Full sales workflow (SO → Delivery → Inventory → AR)
 - Payment processing (AP and AR)
-- All 9 report endpoints
+- All report endpoints (termasuk laporan retur)
 - Insufficient stock rejection
-- Unauthorized access denial
+- Unauthorized access denial & audit log permission
+- CRUD/update/delete transaksi, reversal stok/AP/AR/jurnal, approval retur, jurnal, saldo awal, COA, pembayaran, dan return refund (integration test)
 
 ## Deployment
 
@@ -378,15 +401,12 @@ See `.env.example` for all configuration options. Key variables:
 - **No partial goods receipt** — Goods receipt receives the full PO in one transaction
 - **No product variants** — Products don't have variants (size, color, etc.)
 - **Basic reporting** — Reports use simple SQL queries without caching
-- **No audit trail** — No comprehensive audit log beyond stock movements
 - **No file uploads** — No support for document attachments
 - **No email notifications** — No email/notification system
 
 ### Future Improvements
-- Add multi-warehouse support
 - Implement partial goods receipts
 - Add product images and variants
-- Implement audit logging
 - Add data export (CSV, PDF)
 - Implement caching layer for reports
 - Add WebSocket for real-time inventory updates

@@ -64,7 +64,7 @@ func (h *SalesOrderHandler) Create(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r.Context())
 	so, err := h.repo.Create(r.Context(), req, userID)
 	if err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Customer or warehouse not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusCreated, "Sales order created", so)
@@ -89,10 +89,19 @@ func (h *SalesOrderHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	so, err := h.repo.Update(r.Context(), id, req)
 	if err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Sales order not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusOK, "Sales order updated", so)
+}
+
+func (h *SalesOrderHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	if err := h.repo.DeleteSalesOrder(r.Context(), id); err != nil {
+		respondRepoError(w, err, "Sales order not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Sales order deleted", nil)
 }
 
 func (h *SalesOrderHandler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
@@ -108,7 +117,7 @@ func (h *SalesOrderHandler) UpdateStatus(w http.ResponseWriter, r *http.Request)
 	}
 	userID := middleware.GetUserIDFromContext(r.Context())
 	if err := h.repo.UpdateStatus(r.Context(), id, req.Status, userID); err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Sales order not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusOK, "Sales order status updated", nil)
@@ -164,7 +173,7 @@ func (h *SalesReturnHandler) Create(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r.Context())
 	sr, err := h.repo.CreateSalesReturn(r.Context(), req, userID)
 	if err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Sales order not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusCreated, "Sales return created", sr)
@@ -180,6 +189,30 @@ func (h *SalesReturnHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 	model.RespondSuccess(w, http.StatusOK, "Sales return retrieved", sr)
 }
 
+func (h *SalesReturnHandler) Update(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	var req model.UpdateSalesReturnRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		model.RespondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	sr, err := h.repo.UpdateSalesReturn(r.Context(), id, req)
+	if err != nil {
+		respondRepoError(w, err, "Sales return not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Sales return updated", sr)
+}
+
+func (h *SalesReturnHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	if err := h.repo.DeleteSalesReturn(r.Context(), id); err != nil {
+		respondRepoError(w, err, "Sales return not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Sales return deleted", nil)
+}
+
 func (h *SalesReturnHandler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
 	var req model.UpdateStatusRequest
@@ -193,7 +226,7 @@ func (h *SalesReturnHandler) UpdateStatus(w http.ResponseWriter, r *http.Request
 	}
 	userID := middleware.GetUserIDFromContext(r.Context())
 	if err := h.repo.UpdateSalesReturnStatus(r.Context(), id, req.Status, userID); err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Sales return not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusOK, "Sales return status updated", nil)

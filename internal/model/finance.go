@@ -118,6 +118,12 @@ type CreatePaymentRequest struct {
 	Notes         string  `json:"notes"`
 }
 
+type UpdatePaymentRequest struct {
+	PaymentDate   string  `json:"payment_date,omitempty"`
+	PaymentMethod string  `json:"payment_method,omitempty"`
+	Notes         *string `json:"notes,omitempty"`
+}
+
 // ---- Opening Balance ----
 
 type OpeningBalanceLine struct {
@@ -131,6 +137,8 @@ type CreateOpeningBalanceRequest struct {
 	Description string               `json:"description"`
 	Lines       []OpeningBalanceLine `json:"lines"`
 }
+
+type UpdateOpeningBalanceRequest = CreateOpeningBalanceRequest
 
 type OpeningBalanceResponse struct {
 	ID          int                `json:"id"`
@@ -221,4 +229,12 @@ type CreateReturnRefundRequest struct {
 	RefundDate   string  `json:"refund_date"`
 	RefundMethod string  `json:"refund_method"`
 	Notes        string  `json:"notes"`
+}
+
+type UpdateReturnRefundRequest struct {
+	AccountID    *int    `json:"account_id,omitempty"`
+	Amount       float64 `json:"amount,omitempty"`
+	RefundDate   string  `json:"refund_date,omitempty"`
+	RefundMethod string  `json:"refund_method,omitempty"`
+	Notes        *string `json:"notes,omitempty"`
 }

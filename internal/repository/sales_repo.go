@@ -20,15 +20,6 @@ func NewSalesRepo(db *pgxpool.Pool) *SalesRepo {
 	return &SalesRepo{db: db}
 }
 
-func (r *SalesRepo) generateSONumber(ctx context.Context) (string, error) {
-	var count int
-	err := r.db.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM sales_orders`).Scan(&count)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("SO-%s-%04d", time.Now().Format("20060102"), count), nil
-}
-
 func validateSalesOrderStock(items []model.CreateSalesOrderItemRequest, available map[int]float64) error {
 	required := make(map[int]float64)
 	for _, item := range items {
@@ -235,7 +226,7 @@ func (r *SalesRepo) Create(ctx context.Context, req model.CreateSalesOrderReques
 		return nil, err
 	}
 
-	soNumber, err := r.generateSONumber(ctx)
+	soNumber, err := nextDocumentNumber(ctx, tx, "sales_orders", "so_number", "SO", time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -633,16 +624,37 @@ func (r *SalesRepo) UpdateStatus(ctx context.Context, id int, status string, use
 	return tx.Commit(ctx)
 }
 
-// ---- Sales Return ----
-
-func (r *SalesRepo) generateSRNumber(ctx context.Context) (string, error) {
-	var count int
-	err := r.db.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM sales_returns`).Scan(&count)
+func (r *SalesRepo) DeleteSalesOrder(ctx context.Context, id int) error {
+	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
-	return fmt.Sprintf("SR-%s-%04d", time.Now().Format("20060102"), count), nil
+	defer tx.Rollback(ctx)
+
+	var status string
+	if err = tx.QueryRow(ctx, `SELECT status FROM sales_orders WHERE id = $1 FOR UPDATE`, id).Scan(&status); err != nil {
+		return err
+	}
+	if status != "draft" && status != "cancelled" {
+		return fmt.Errorf("can only delete draft or cancelled sales orders")
+	}
+
+	var linked int
+	if err = tx.QueryRow(ctx,
+		`SELECT (SELECT COUNT(*) FROM accounts_receivable WHERE so_id = $1)
+		      + (SELECT COUNT(*) FROM sales_returns WHERE so_id = $1)`, id).Scan(&linked); err != nil {
+		return err
+	}
+	if linked > 0 {
+		return fmt.Errorf("cannot delete sales order with existing transactions")
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM sales_orders WHERE id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
+
+// ---- Sales Return ----
 
 func (r *SalesRepo) ListSalesReturns(ctx context.Context, page, perPage int, q string, warehouseID int) ([]model.SalesReturn, int, error) {
 	var total int
@@ -806,7 +818,7 @@ func (r *SalesRepo) CreateSalesReturn(ctx context.Context, req model.CreateSales
 	}
 	taxAmount, totalAmount := calculateTaxTotals(subtotal, soTaxRate)
 
-	srNumber, err := r.generateSRNumber(ctx)
+	srNumber, err := nextDocumentNumber(ctx, tx, "sales_returns", "sr_number", "SR", time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -835,6 +847,138 @@ func (r *SalesRepo) CreateSalesReturn(ctx context.Context, req model.CreateSales
 		return nil, err
 	}
 	return r.FindSalesReturnByID(ctx, srID)
+}
+
+func (r *SalesRepo) UpdateSalesReturn(ctx context.Context, id int, req model.UpdateSalesReturnRequest) (*model.SalesReturn, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var status string
+	var soID, warehouseID int
+	var returnDate time.Time
+	var taxRate float64
+	var notes string
+	err = tx.QueryRow(ctx,
+		`SELECT status, so_id, warehouse_id, return_date, tax_rate, COALESCE(notes, '')
+		 FROM sales_returns WHERE id = $1 FOR UPDATE`, id).
+		Scan(&status, &soID, &warehouseID, &returnDate, &taxRate, &notes)
+	if err != nil {
+		return nil, fmt.Errorf("sales return not found: %w", err)
+	}
+	if status != "pending" {
+		return nil, fmt.Errorf("can only update sales returns in pending status")
+	}
+
+	effectiveWarehouseID := warehouseID
+	if req.WarehouseID > 0 && req.WarehouseID != warehouseID {
+		var exists int
+		if err = tx.QueryRow(ctx, `SELECT 1 FROM warehouses WHERE id = $1`, req.WarehouseID).Scan(&exists); err != nil {
+			return nil, fmt.Errorf("warehouse not found")
+		}
+		effectiveWarehouseID = req.WarehouseID
+	}
+	effectiveDate := returnDate.Format("2006-01-02")
+	if req.ReturnDate != "" {
+		effectiveDate = req.ReturnDate
+	}
+	if req.Notes != nil {
+		notes = *req.Notes
+	}
+
+	subtotal := 0.0
+	if len(req.Items) > 0 {
+		rows, err := tx.Query(ctx,
+			`SELECT soi.id, soi.product_id, soi.unit_price,
+			        soi.quantity - COALESCE((
+			            SELECT SUM(sri.quantity_returned)
+			            FROM sales_return_items sri
+			            JOIN sales_returns sr ON sr.id = sri.sr_id
+			            WHERE sr.so_id = $1 AND sr.id <> $2 AND sr.status IN ('pending', 'approved') AND sri.so_item_id = soi.id
+			        ), 0) AS remaining
+			 FROM sales_order_items soi
+			 WHERE soi.so_id = $1`, soID, id)
+		if err != nil {
+			return nil, err
+		}
+		allowed := make(map[int]returnableLine)
+		for rows.Next() {
+			var l returnableLine
+			if err := rows.Scan(&l.ItemID, &l.ProductID, &l.UnitPrice, &l.MaxReturnQty); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			allowed[l.ItemID] = l
+		}
+		rows.Close()
+
+		norm := make([]struct {
+			LineID    int
+			ProductID int
+			Quantity  float64
+		}, len(req.Items))
+		for i, it := range req.Items {
+			norm[i].LineID = it.SOItemID
+			norm[i].ProductID = it.ProductID
+			norm[i].Quantity = it.QuantityReturned
+		}
+		subtotal, err = validateReturnQuantities(norm, allowed)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx, `DELETE FROM sales_return_items WHERE sr_id = $1`, id); err != nil {
+			return nil, err
+		}
+		for _, item := range req.Items {
+			ref := allowed[item.SOItemID]
+			lineTotal := roundMoney(item.QuantityReturned * ref.UnitPrice)
+			if _, err = tx.Exec(ctx,
+				`INSERT INTO sales_return_items (sr_id, so_item_id, product_id, quantity_returned, unit_price, total_price)
+				 VALUES ($1, $2, $3, $4, $5, $6)`,
+				id, item.SOItemID, item.ProductID, item.QuantityReturned, ref.UnitPrice, lineTotal); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		if err = tx.QueryRow(ctx, `SELECT subtotal FROM sales_returns WHERE id = $1`, id).Scan(&subtotal); err != nil {
+			return nil, err
+		}
+	}
+
+	taxAmount, totalAmount := calculateTaxTotals(subtotal, taxRate)
+	if _, err = tx.Exec(ctx,
+		`UPDATE sales_returns
+		 SET warehouse_id = $1, return_date = $2, notes = $3, subtotal = $4, tax_amount = $5, total_amount = $6
+		 WHERE id = $7`,
+		effectiveWarehouseID, effectiveDate, notes, subtotal, taxAmount, totalAmount, id); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.FindSalesReturnByID(ctx, id)
+}
+
+func (r *SalesRepo) DeleteSalesReturn(ctx context.Context, id int) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var status string
+	if err = tx.QueryRow(ctx, `SELECT status FROM sales_returns WHERE id = $1 FOR UPDATE`, id).Scan(&status); err != nil {
+		return fmt.Errorf("sales return not found: %w", err)
+	}
+	if status != "pending" {
+		return fmt.Errorf("can only delete pending sales returns")
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM sales_returns WHERE id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (r *SalesRepo) UpdateSalesReturnStatus(ctx context.Context, id int, status string, userID int) error {
@@ -1022,7 +1166,12 @@ func (r *SalesRepo) UpdateSalesReturnStatus(ctx context.Context, id int, status 
 	}
 
 	if _, err = tx.Exec(ctx,
-		`UPDATE sales_returns SET status = $1, approved_by = $2, approved_at = NOW(), refund_amount = $3, refund_status = $4 WHERE id = $5`,
+		`UPDATE sales_returns
+		 SET status = $1::text,
+		     approved_by = CASE WHEN $1::text = 'approved' THEN $2::int ELSE NULL END,
+		     approved_at = CASE WHEN $1::text = 'approved' THEN NOW() ELSE NULL END,
+		     refund_amount = $3, refund_status = $4
+		 WHERE id = $5`,
 		status, userID, refundAmount, refundStatus, id); err != nil {
 		return err
 	}

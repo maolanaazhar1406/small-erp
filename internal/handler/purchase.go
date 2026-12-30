@@ -58,7 +58,7 @@ func (h *PurchaseOrderHandler) Create(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r.Context())
 	po, err := h.repo.Create(r.Context(), req, userID)
 	if err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Supplier not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusCreated, "Purchase order created", po)
@@ -83,10 +83,19 @@ func (h *PurchaseOrderHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	po, err := h.repo.Update(r.Context(), id, req)
 	if err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Purchase order not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusOK, "Purchase order updated", po)
+}
+
+func (h *PurchaseOrderHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	if err := h.repo.DeletePurchaseOrder(r.Context(), id); err != nil {
+		respondRepoError(w, err, "Purchase order not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Purchase order deleted", nil)
 }
 
 func (h *PurchaseOrderHandler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
@@ -101,7 +110,7 @@ func (h *PurchaseOrderHandler) UpdateStatus(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err := h.repo.UpdateStatus(r.Context(), id, req.Status); err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Purchase order not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusOK, "Purchase order status updated", nil)
@@ -160,7 +169,7 @@ func (h *GoodsReceiptHandler) Create(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r.Context())
 	gr, err := h.repo.CreateGoodsReceipt(r.Context(), req, userID)
 	if err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Purchase order not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusCreated, "Goods receipt created", gr)
@@ -174,6 +183,30 @@ func (h *GoodsReceiptHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	model.RespondSuccess(w, http.StatusOK, "Goods receipt retrieved", gr)
+}
+
+func (h *GoodsReceiptHandler) Update(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	var req model.UpdateGoodsReceiptRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		model.RespondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	gr, err := h.repo.UpdateGoodsReceipt(r.Context(), id, req)
+	if err != nil {
+		respondRepoError(w, err, "Goods receipt not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Goods receipt updated", gr)
+}
+
+func (h *GoodsReceiptHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	if err := h.repo.DeleteGoodsReceipt(r.Context(), id); err != nil {
+		respondRepoError(w, err, "Goods receipt not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Goods receipt deleted", nil)
 }
 
 // ---- Purchase Return Handler ----
@@ -226,7 +259,7 @@ func (h *PurchaseReturnHandler) Create(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserIDFromContext(r.Context())
 	pr, err := h.repo.CreatePurchaseReturn(r.Context(), req, userID)
 	if err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Purchase order not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusCreated, "Purchase return created", pr)
@@ -242,6 +275,30 @@ func (h *PurchaseReturnHandler) GetByID(w http.ResponseWriter, r *http.Request) 
 	model.RespondSuccess(w, http.StatusOK, "Purchase return retrieved", pr)
 }
 
+func (h *PurchaseReturnHandler) Update(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	var req model.UpdatePurchaseReturnRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		model.RespondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	pr, err := h.repo.UpdatePurchaseReturn(r.Context(), id, req)
+	if err != nil {
+		respondRepoError(w, err, "Purchase return not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Purchase return updated", pr)
+}
+
+func (h *PurchaseReturnHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	if err := h.repo.DeletePurchaseReturn(r.Context(), id); err != nil {
+		respondRepoError(w, err, "Purchase return not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Purchase return deleted", nil)
+}
+
 func (h *PurchaseReturnHandler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
 	var req model.UpdateStatusRequest
@@ -255,7 +312,7 @@ func (h *PurchaseReturnHandler) UpdateStatus(w http.ResponseWriter, r *http.Requ
 	}
 	userID := middleware.GetUserIDFromContext(r.Context())
 	if err := h.repo.UpdatePurchaseReturnStatus(r.Context(), id, req.Status, userID); err != nil {
-		model.RespondError(w, http.StatusBadRequest, err.Error())
+		respondRepoError(w, err, "Purchase return not found")
 		return
 	}
 	model.RespondSuccess(w, http.StatusOK, "Purchase return status updated", nil)
