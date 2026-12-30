@@ -62,3 +62,23 @@ type StockAdjustmentRequest struct {
 	Notes       string  `json:"notes"`
 	Reason      string  `json:"reason,omitempty"`
 }
+
+type OpeningStockItemRequest struct {
+	WarehouseID int     `json:"warehouse_id"`
+	ProductID   int     `json:"product_id"`
+	Quantity    float64 `json:"quantity"`
+	UnitCost    float64 `json:"unit_cost,omitempty"`
+}
+
+type CreateOpeningStockRequest struct {
+	EntryDate string                    `json:"entry_date"`
+	Notes     string                    `json:"notes"`
+	Items     []OpeningStockItemRequest `json:"items"`
+}
+
+type OpeningStock struct {
+	ID        int                       `json:"id"`
+	EntryDate string                    `json:"entry_date"`
+	Notes     string                    `json:"notes"`
+	Items     []OpeningStockItemRequest `json:"items,omitempty"`
+}

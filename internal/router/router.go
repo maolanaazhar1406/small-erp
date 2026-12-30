@@ -139,6 +139,9 @@ func NewRouter(db *pgxpool.Pool, cfg *config.Config) *chi.Mux {
 			r.Get("/inventory", middleware.RequirePermission("inventory:read", inventoryHandler.List))
 			r.Get("/inventory/movements", middleware.RequirePermission("inventory:read", inventoryHandler.Movements))
 			r.Post("/inventory/adjustments", middleware.RequirePermission("inventory:create", inventoryHandler.Adjustment))
+			r.Get("/inventory/opening-stocks", middleware.RequirePermission("inventory:read", inventoryHandler.ListOpeningStocks))
+			r.Post("/inventory/opening-stocks", middleware.RequirePermission("inventory:create", inventoryHandler.OpeningStock))
+			r.Delete("/inventory/opening-stocks/{id}", middleware.RequirePermission("inventory:delete", inventoryHandler.DeleteOpeningStock))
 
 			// Sales Order management
 			soHandler := handler.NewSalesOrderHandler(db)

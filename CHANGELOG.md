@@ -38,6 +38,18 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
   - Goods receipt tidak dapat dihapus bila ada bukti pembayaran (pending maupun approved) pada AP terkait; sales order tidak dapat dihapus bila ada bukti pembayaran pada AR terkait.
 - **Validation**
   - `go test ./... -count=1`, smoke test, integration test (termasuk skenario pending/approved payment dan blok hapus GR oleh bukti pembayaran) lulus.
+
+### 2026-12-30 — Saldo awal stok (migrasi inventory)
+
+- **Added**
+  - Endpoint `POST /api/v1/inventory/opening-stocks` (`inventory:create`) untuk input saldo awal stok migrasi per produk+gudang.
+  - Payload: `entry_date`, `notes`, `items[]` (`warehouse_id`, `product_id`, `quantity`, `unit_cost` opsional; default pakai `products.cost`).
+  - Setiap item membuat/update baris inventory, mencatat `stock_movements` (`movement_type=in`, `reference_type=opening_stock`).
+  - Jika total nilai > 0, otomatis membuat jurnal `JE-OBSTK-*` (Debit 1300 Persediaan, Kredit 3100 Owner Equity) agar nilai persediaan masuk neraca.
+  - Frontend: menu/resource **Saldo Awal Stok** (`/r/opening-stock`) untuk input bulk.
+  - Script utilitas `scripts/truncate_transactions.sql` untuk mengosongkan data transaksi (laporan jadi 0) tanpa menghapus master data.
+- **Guard**
+  - Ditolak jika produk+gudang sudah memiliki `stock_movements` atau qty inventory sudah tidak nol (mencegah duplikasi saldo awal).
 - **Validation**
   - `gofmt`, `go test ./... -count=1`, `go build ./cmd/server`, migration `up`/`down`/`up` pada database terisolasi, unit/integration repository (`REPORT_TEST_DATABASE_URL`, `SALES_TEST_DATABASE_URL`), smoke test, dan integration test API lulus.
 

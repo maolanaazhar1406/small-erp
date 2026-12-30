@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"github.com/go-chi/chi/v5"
 	"net/http"
 	"strconv"
 
@@ -80,4 +81,60 @@ func (h *InventoryHandler) Adjustment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	model.RespondSuccess(w, http.StatusCreated, "Stock adjustment created", inv)
+}
+
+func (h *InventoryHandler) OpeningStock(w http.ResponseWriter, r *http.Request) {
+	var req model.CreateOpeningStockRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		model.RespondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	var errs []model.FieldError
+	if req.EntryDate == "" {
+		errs = append(errs, model.FieldError{Field: "entry_date", Message: "is required"})
+	}
+	if len(req.Items) == 0 {
+		errs = append(errs, model.FieldError{Field: "items", Message: "at least one item is required"})
+	}
+	for i, item := range req.Items {
+		if item.WarehouseID == 0 {
+			errs = append(errs, model.FieldError{Field: "items[" + strconv.Itoa(i) + "].warehouse_id", Message: "is required"})
+		}
+		if item.ProductID == 0 {
+			errs = append(errs, model.FieldError{Field: "items[" + strconv.Itoa(i) + "].product_id", Message: "is required"})
+		}
+		if item.Quantity <= 0 {
+			errs = append(errs, model.FieldError{Field: "items[" + strconv.Itoa(i) + "].quantity", Message: "must be greater than 0"})
+		}
+	}
+	if len(errs) > 0 {
+		model.RespondValidationError(w, "Validation failed", errs)
+		return
+	}
+	userID := middleware.GetUserIDFromContext(r.Context())
+	res, err := h.repo.CreateOpeningStock(r.Context(), req, userID)
+	if err != nil {
+		model.RespondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	model.RespondSuccess(w, http.StatusCreated, "Opening stock created", res)
+}
+
+func (h *InventoryHandler) ListOpeningStocks(w http.ResponseWriter, r *http.Request) {
+	page, perPage := model.GetPaginationParams(r)
+	items, total, err := h.repo.ListOpeningStocks(r.Context(), page, perPage)
+	if err != nil {
+		model.RespondError(w, http.StatusInternalServerError, "Failed to list opening stocks")
+		return
+	}
+	model.RespondSuccessWithMeta(w, http.StatusOK, "Opening stocks retrieved", items, &model.Meta{Page: page, PerPage: perPage, Total: total})
+}
+
+func (h *InventoryHandler) DeleteOpeningStock(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "id"))
+	if err := h.repo.DeleteOpeningStock(r.Context(), id); err != nil {
+		respondRepoError(w, err, "Opening stock not found")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Opening stock deleted", nil)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/user/small-erp/internal/model"
@@ -253,4 +254,271 @@ func (r *InventoryRepo) CreateAdjustment(ctx context.Context, req model.StockAdj
 	}
 
 	return r.GetByProductAndWarehouse(ctx, req.ProductID, req.WarehouseID)
+}
+
+func (r *InventoryRepo) CreateOpeningStock(ctx context.Context, req model.CreateOpeningStockRequest, userID int) (map[string]interface{}, error) {
+	if req.EntryDate == "" {
+		return nil, fmt.Errorf("entry_date is required")
+	}
+	if len(req.Items) == 0 {
+		return nil, fmt.Errorf("at least one item is required")
+	}
+
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	type resultItem struct {
+		WarehouseID int     `json:"warehouse_id"`
+		ProductID   int     `json:"product_id"`
+		Quantity    float64 `json:"quantity"`
+		UnitCost    float64 `json:"unit_cost"`
+		TotalCost   float64 `json:"total_cost"`
+	}
+	var results []resultItem
+	var totalValue float64
+
+	for _, item := range req.Items {
+		if item.WarehouseID <= 0 {
+			return nil, fmt.Errorf("warehouse_id is required")
+		}
+		if item.ProductID <= 0 {
+			return nil, fmt.Errorf("product_id is required")
+		}
+		if item.Quantity <= 0 {
+			return nil, fmt.Errorf("quantity must be greater than 0")
+		}
+
+		var whExists int
+		if err = tx.QueryRow(ctx, `SELECT 1 FROM warehouses WHERE id = $1`, item.WarehouseID).Scan(&whExists); err != nil {
+			return nil, fmt.Errorf("warehouse not found")
+		}
+		var productCost float64
+		if err = tx.QueryRow(ctx, `SELECT COALESCE(cost,0) FROM products WHERE id = $1`, item.ProductID).Scan(&productCost); err != nil {
+			return nil, fmt.Errorf("product not found")
+		}
+		unitCost := item.UnitCost
+		if unitCost <= 0 {
+			unitCost = productCost
+		}
+
+		var existingMoves int
+		if err = tx.QueryRow(ctx,
+			`SELECT COUNT(*) FROM stock_movements WHERE product_id = $1 AND warehouse_id = $2`,
+			item.ProductID, item.WarehouseID).Scan(&existingMoves); err != nil {
+			return nil, err
+		}
+		if existingMoves > 0 {
+			return nil, fmt.Errorf("cannot create opening stock: product %d in warehouse %d already has stock movements", item.ProductID, item.WarehouseID)
+		}
+
+		_, err = tx.Exec(ctx,
+			`INSERT INTO inventory (product_id, warehouse_id, quantity, last_updated)
+			 VALUES ($1, $2, 0, NOW())
+			 ON CONFLICT (product_id, warehouse_id) DO NOTHING`,
+			item.ProductID, item.WarehouseID)
+		if err != nil {
+			return nil, err
+		}
+		var currentQty float64
+		if err = tx.QueryRow(ctx,
+			`SELECT quantity FROM inventory WHERE product_id = $1 AND warehouse_id = $2 FOR UPDATE`,
+			item.ProductID, item.WarehouseID).Scan(&currentQty); err != nil {
+			return nil, err
+		}
+		if currentQty != 0 {
+			return nil, fmt.Errorf("cannot create opening stock: product %d in warehouse %d already has quantity", item.ProductID, item.WarehouseID)
+		}
+
+		if _, err = tx.Exec(ctx,
+			`UPDATE inventory SET quantity = $1, last_updated = NOW() WHERE product_id = $2 AND warehouse_id = $3`,
+			item.Quantity, item.ProductID, item.WarehouseID); err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO stock_movements (product_id, warehouse_id, movement_type, quantity, reference_type, notes, created_by)
+			 VALUES ($1, $2, 'in', $3, 'opening_stock', $4, $5)`,
+			item.ProductID, item.WarehouseID, item.Quantity, strings.TrimSpace(req.Notes), userID); err != nil {
+			return nil, err
+		}
+		if unitCost > 0 {
+			if _, err = tx.Exec(ctx, `UPDATE products SET cost = $1, updated_at = NOW() WHERE id = $2 AND (cost IS NULL OR cost = 0)`, unitCost, item.ProductID); err != nil {
+				return nil, err
+			}
+		}
+
+		lineTotal := roundMoney(item.Quantity * unitCost)
+		totalValue += lineTotal
+		results = append(results, resultItem{WarehouseID: item.WarehouseID, ProductID: item.ProductID, Quantity: item.Quantity, UnitCost: unitCost, TotalCost: lineTotal})
+	}
+
+	totalValue = roundMoney(totalValue)
+	var journalID interface{}
+	if totalValue > 0 {
+		var jeID int
+		jeNumber := fmt.Sprintf("JE-OBSTK-%d", time.Now().Unix())
+		if err = tx.QueryRow(ctx,
+			`INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, created_by)
+			 VALUES ($1, $2, $3, 'opening_stock', $4) RETURNING id`,
+			jeNumber, req.EntryDate, func() string {
+				if strings.TrimSpace(req.Notes) != "" {
+					return "Opening stock - " + strings.TrimSpace(req.Notes)
+				}
+				return "Opening stock"
+			}(), userID).Scan(&jeID); err != nil {
+			return nil, err
+		}
+		var invAccID, equityAccID int
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1300'`).Scan(&invAccID); err != nil {
+			return nil, fmt.Errorf("inventory account (1300) not found: %w", err)
+		}
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '3100'`).Scan(&equityAccID); err != nil {
+			return nil, fmt.Errorf("equity account (3100) not found: %w", err)
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1,$2,$3,0,'Opening inventory')`,
+			jeID, invAccID, totalValue); err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1,$2,0,$3,'Opening inventory offset')`,
+			jeID, equityAccID, totalValue); err != nil {
+			return nil, err
+		}
+		journalID = jeID
+	}
+
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{
+		"entry_date":  req.EntryDate,
+		"notes":       req.Notes,
+		"items_count": len(results),
+		"total_value": totalValue,
+		"journal_id":  journalID,
+		"items":       results,
+	}, nil
+}
+
+func (r *InventoryRepo) ListOpeningStocks(ctx context.Context, page, perPage int) ([]map[string]interface{}, int, error) {
+	var total int
+	if err := r.db.QueryRow(ctx, `SELECT COUNT(*) FROM stock_movements WHERE reference_type = 'opening_stock'`).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	offset := (page - 1) * perPage
+	rows, err := r.db.Query(ctx,
+		`SELECT sm.id, sm.product_id, p.name, sm.warehouse_id, w.name, sm.quantity, COALESCE(p.cost,0), COALESCE(sm.notes,''), sm.created_at
+		 FROM stock_movements sm
+		 JOIN products p ON sm.product_id = p.id
+		 JOIN warehouses w ON sm.warehouse_id = w.id
+		 WHERE sm.reference_type = 'opening_stock'
+		 ORDER BY sm.created_at DESC, sm.id DESC
+		 LIMIT $1 OFFSET $2`, perPage, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	items := []map[string]interface{}{}
+	for rows.Next() {
+		var id, productID, warehouseID int
+		var productName, warehouseName, notes string
+		var qty, cost float64
+		var createdAt time.Time
+		if err := rows.Scan(&id, &productID, &productName, &warehouseID, &warehouseName, &qty, &cost, &notes, &createdAt); err != nil {
+			return nil, 0, err
+		}
+		items = append(items, map[string]interface{}{
+			"id":             id,
+			"product_id":     productID,
+			"product_name":   productName,
+			"warehouse_id":   warehouseID,
+			"warehouse_name": warehouseName,
+			"quantity":       qty,
+			"unit_cost":      cost,
+			"total_cost":     roundMoney(qty * cost),
+			"notes":          notes,
+			"created_at":     createdAt,
+		})
+	}
+	return items, total, nil
+}
+
+func (r *InventoryRepo) DeleteOpeningStock(ctx context.Context, movementID int) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var productID, warehouseID int
+	var qty float64
+	var refType string
+	var notes string
+	var createdAt time.Time
+	err = tx.QueryRow(ctx,
+		`SELECT product_id, warehouse_id, quantity, reference_type, COALESCE(notes,''), created_at
+		 FROM stock_movements WHERE id = $1 FOR UPDATE`, movementID).
+		Scan(&productID, &warehouseID, &qty, &refType, &notes, &createdAt)
+	if err != nil {
+		return err
+	}
+	if refType != "opening_stock" {
+		return fmt.Errorf("only opening stock movements can be deleted")
+	}
+
+	var later int
+	if err = tx.QueryRow(ctx,
+		`SELECT COUNT(*) FROM stock_movements WHERE product_id = $1 AND warehouse_id = $2 AND id <> $3`,
+		productID, warehouseID, movementID).Scan(&later); err != nil {
+		return err
+	}
+	if later > 0 {
+		return fmt.Errorf("cannot delete opening stock because later stock movements exist")
+	}
+
+	tag, err := tx.Exec(ctx,
+		`UPDATE inventory SET quantity = quantity - $1, last_updated = NOW()
+		 WHERE product_id = $2 AND warehouse_id = $3 AND quantity >= $1`,
+		qty, productID, warehouseID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("cannot reverse inventory for opening stock")
+	}
+
+	var unitCost float64
+	_ = tx.QueryRow(ctx, `SELECT COALESCE(cost,0) FROM products WHERE id = $1`, productID).Scan(&unitCost)
+	totalValue := roundMoney(qty * unitCost)
+	if totalValue > 0 {
+		var jeID int
+		jeNumber := fmt.Sprintf("JE-OBSTK-REV-%d", movementID)
+		if err = tx.QueryRow(ctx,
+			`INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, reference_id)
+			 VALUES ($1, $2, $3, 'opening_stock_reversal', $4) RETURNING id`,
+			jeNumber, createdAt.Format("2006-01-02"), fmt.Sprintf("Reversal opening stock movement #%d", movementID), movementID).Scan(&jeID); err != nil {
+			return err
+		}
+		var invAccID, equityAccID int
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '1300'`).Scan(&invAccID); err != nil {
+			return err
+		}
+		if err = tx.QueryRow(ctx, `SELECT id FROM chart_of_accounts WHERE code = '3100'`).Scan(&equityAccID); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1,$2,$3,0,'Reverse opening inventory')`, jeID, equityAccID, totalValue); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, description) VALUES ($1,$2,0,$3,'Reverse opening inventory')`, jeID, invAccID, totalValue); err != nil {
+			return err
+		}
+	}
+
+	if _, err = tx.Exec(ctx, `DELETE FROM stock_movements WHERE id = $1`, movementID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
