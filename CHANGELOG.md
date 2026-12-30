@@ -62,6 +62,22 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
   - `cost` tetap dipakai sebagai nilai HPP final untuk COGS/jurnal persediaan.
 - **Validation**
   - `go test ./... -count=1` lulus; smoke API create/update produk menghitung HPP dan harga jual sesuai rumus.
+
+### 2026-12-30 — Role bisnis baru + contoh user
+
+- **Added**
+  - Migration `000012_add_business_roles.up.sql` & `.down.sql`.
+  - Role baru:
+    - `finance` (Finance & Accounting / Keuangan)
+    - `scm` (Supply Chain, Gudang & Pengadaan / SCM & Inventory)
+    - `sales` (Sales & CRM / Penjualan)
+    - `hr` (Human Resources / HR & Payroll)
+  - Contoh user: `finance` / `finance123`, `scm` / `scm123`, `sales` / `sales123`, `hr` / `hr123`.
+  - Mapping permission per role:
+    - Finance: `finance:*`, `finance:approve`, `reports:read`, `audit:read`, read master/transaksi terkait.
+    - SCM: `products:*`, `suppliers:*`, `purchases:*` (+approve), `inventory:*`, `reports:read`, read terkait.
+    - Sales: `customers:*`, `sales:*` (+approve), `products:read`, `inventory:read`, `reports:read`, `suppliers:read`.
+    - HR: `users:*`, `roles:*`, `reports:read`, `audit:read` (modul payroll/karyawan khusus belum tersedia di aplikasi).
 - **Validation**
   - `gofmt`, `go test ./... -count=1`, `go build ./cmd/server`, migration `up`/`down`/`up` pada database terisolasi, unit/integration repository (`REPORT_TEST_DATABASE_URL`, `SALES_TEST_DATABASE_URL`), smoke test, dan integration test API lulus.
 
