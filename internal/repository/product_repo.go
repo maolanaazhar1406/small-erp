@@ -156,6 +156,18 @@ func (r *ProductRepo) DeleteUnit(ctx context.Context, id int) error {
 	return err
 }
 
+func normalizeProductHPP(purchaseCost, overheadCost, marginPercent, cost, price float64) (float64, float64, float64, float64, float64) {
+	hpp := cost
+	if purchaseCost > 0 || overheadCost > 0 {
+		hpp = roundMoney(purchaseCost + overheadCost)
+	}
+	sell := price
+	if marginPercent > 0 {
+		sell = roundMoney(hpp * (1 + marginPercent/100))
+	}
+	return purchaseCost, overheadCost, marginPercent, hpp, sell
+}
+
 // ---- Products ----
 
 func (r *ProductRepo) ListProducts(ctx context.Context, page, perPage int, q string) ([]model.Product, int, error) {
@@ -170,7 +182,8 @@ func (r *ProductRepo) ListProducts(ctx context.Context, page, perPage int, q str
 	offset := (page - 1) * perPage
 	rows, err := r.db.Query(ctx,
 		`SELECT p.id, p.code, p.name, p.description, p.category_id, COALESCE(c.name, ''), p.unit_id, COALESCE(u.name, ''),
-		        p.price, p.cost, p.min_stock, p.is_active, p.created_at, p.updated_at
+		        p.price, p.cost, COALESCE(p.purchase_cost,0), COALESCE(p.overhead_cost,0), COALESCE(p.margin_percent,0),
+		        p.min_stock, p.is_active, p.created_at, p.updated_at
 		 FROM products p
 		 LEFT JOIN product_categories c ON p.category_id = c.id
 		 LEFT JOIN units u ON p.unit_id = u.id
@@ -185,7 +198,8 @@ func (r *ProductRepo) ListProducts(ctx context.Context, page, perPage int, q str
 	for rows.Next() {
 		var p model.Product
 		if err := rows.Scan(&p.ID, &p.Code, &p.Name, &p.Description, &p.CategoryID, &p.CategoryName,
-			&p.UnitID, &p.UnitName, &p.Price, &p.Cost, &p.MinStock, &p.IsActive, &p.CreatedAt, &p.UpdatedAt); err != nil {
+			&p.UnitID, &p.UnitName, &p.Price, &p.Cost, &p.PurchaseCost, &p.OverheadCost, &p.MarginPercent,
+			&p.MinStock, &p.IsActive, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, 0, err
 		}
 		products = append(products, p)
@@ -197,13 +211,15 @@ func (r *ProductRepo) FindProductByID(ctx context.Context, id int) (*model.Produ
 	p := &model.Product{}
 	err := r.db.QueryRow(ctx,
 		`SELECT p.id, p.code, p.name, p.description, p.category_id, COALESCE(c.name, ''), p.unit_id, COALESCE(u.name, ''),
-		        p.price, p.cost, p.min_stock, p.is_active, p.created_at, p.updated_at
+		        p.price, p.cost, COALESCE(p.purchase_cost,0), COALESCE(p.overhead_cost,0), COALESCE(p.margin_percent,0),
+		        p.min_stock, p.is_active, p.created_at, p.updated_at
 		 FROM products p
 		 LEFT JOIN product_categories c ON p.category_id = c.id
 		 LEFT JOIN units u ON p.unit_id = u.id
 		 WHERE p.id = $1`, id).Scan(
 		&p.ID, &p.Code, &p.Name, &p.Description, &p.CategoryID, &p.CategoryName,
-		&p.UnitID, &p.UnitName, &p.Price, &p.Cost, &p.MinStock, &p.IsActive, &p.CreatedAt, &p.UpdatedAt)
+		&p.UnitID, &p.UnitName, &p.Price, &p.Cost, &p.PurchaseCost, &p.OverheadCost, &p.MarginPercent,
+		&p.MinStock, &p.IsActive, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -217,11 +233,18 @@ func (r *ProductRepo) CreateProduct(ctx context.Context, req model.CreateProduct
 	}
 	defer tx.Rollback(ctx)
 
+	purchaseCost, overheadCost, marginPercent, hpp, sell := normalizeProductHPP(req.PurchaseCost, req.OverheadCost, req.MarginPercent, req.Cost, req.Price)
+	if sell == 0 && req.Price > 0 {
+		sell = req.Price
+	}
+	if hpp == 0 && req.Cost > 0 {
+		hpp = req.Cost
+	}
 	var id int
 	err = tx.QueryRow(ctx,
-		`INSERT INTO products (code, name, description, category_id, unit_id, price, cost, min_stock)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-		req.Code, req.Name, req.Description, req.CategoryID, req.UnitID, req.Price, req.Cost, req.MinStock).Scan(&id)
+		`INSERT INTO products (code, name, description, category_id, unit_id, price, cost, purchase_cost, overhead_cost, margin_percent, min_stock)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+		req.Code, req.Name, req.Description, req.CategoryID, req.UnitID, sell, hpp, purchaseCost, overheadCost, marginPercent, req.MinStock).Scan(&id)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create product: %w", err)
 	}
@@ -241,50 +264,81 @@ func (r *ProductRepo) CreateProduct(ctx context.Context, req model.CreateProduct
 }
 
 func (r *ProductRepo) UpdateProduct(ctx context.Context, id int, req model.UpdateProductRequest) (*model.Product, error) {
-	query := `UPDATE products SET updated_at = NOW()`
-	args := []interface{}{}
-	argIdx := 1
+	current, err := r.FindProductByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
 
+	name := current.Name
 	if req.Name != "" {
-		query += fmt.Sprintf(", name = $%d", argIdx)
-		args = append(args, req.Name)
-		argIdx++
+		name = req.Name
 	}
+	description := current.Description
 	if req.Description != "" {
-		query += fmt.Sprintf(", description = $%d", argIdx)
-		args = append(args, req.Description)
-		argIdx++
+		description = req.Description
 	}
+	categoryID := current.CategoryID
 	if req.CategoryID != nil {
-		query += fmt.Sprintf(", category_id = $%d", argIdx)
-		args = append(args, *req.CategoryID)
-		argIdx++
+		categoryID = req.CategoryID
 	}
+	unitID := current.UnitID
 	if req.UnitID != nil {
-		query += fmt.Sprintf(", unit_id = $%d", argIdx)
-		args = append(args, *req.UnitID)
-		argIdx++
+		unitID = req.UnitID
 	}
-	if req.Price != 0 {
-		query += fmt.Sprintf(", price = $%d", argIdx)
-		args = append(args, req.Price)
-		argIdx++
-	}
-	if req.Cost != 0 {
-		query += fmt.Sprintf(", cost = $%d", argIdx)
-		args = append(args, req.Cost)
-		argIdx++
-	}
+	isActive := current.IsActive
 	if req.IsActive != nil {
-		query += fmt.Sprintf(", is_active = $%d", argIdx)
-		args = append(args, *req.IsActive)
-		argIdx++
+		isActive = *req.IsActive
+	}
+	minStock := current.MinStock
+	if req.MinStock != nil {
+		minStock = *req.MinStock
 	}
 
-	query += fmt.Sprintf(" WHERE id = $%d", argIdx)
-	args = append(args, id)
+	purchaseCost := current.PurchaseCost
+	if req.PurchaseCost != nil {
+		purchaseCost = *req.PurchaseCost
+	}
+	overheadCost := current.OverheadCost
+	if req.OverheadCost != nil {
+		overheadCost = *req.OverheadCost
+	}
+	marginPercent := current.MarginPercent
+	if req.MarginPercent != nil {
+		marginPercent = *req.MarginPercent
+	}
+	hpp := current.Cost
+	if req.Cost != nil {
+		hpp = *req.Cost
+	}
+	sell := current.Price
+	if req.Price != nil {
+		sell = *req.Price
+	}
 
-	_, err := r.db.Exec(ctx, query, args...)
+	// Recalculate HPP from components when components are provided.
+	if req.PurchaseCost != nil || req.OverheadCost != nil || req.MarginPercent != nil || req.Cost != nil || req.Price != nil {
+		_, _, _, hppCalc, sellCalc := normalizeProductHPP(purchaseCost, overheadCost, marginPercent, hpp, sell)
+		if req.PurchaseCost != nil || req.OverheadCost != nil {
+			hpp = hppCalc
+		}
+		if req.MarginPercent != nil {
+			sell = sellCalc
+		}
+		// Explicit cost/price overrides win.
+		if req.Cost != nil {
+			hpp = *req.Cost
+		}
+		if req.Price != nil {
+			sell = *req.Price
+		}
+	}
+
+	_, err = r.db.Exec(ctx,
+		`UPDATE products
+		 SET name=$1, description=$2, category_id=$3, unit_id=$4, price=$5, cost=$6,
+		     purchase_cost=$7, overhead_cost=$8, margin_percent=$9, min_stock=$10, is_active=$11, updated_at=NOW()
+		 WHERE id=$12`,
+		name, description, categoryID, unitID, sell, hpp, purchaseCost, overheadCost, marginPercent, minStock, isActive, id)
 	if err != nil {
 		return nil, err
 	}

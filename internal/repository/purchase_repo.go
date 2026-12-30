@@ -563,7 +563,11 @@ func (r *PurchaseRepo) CreateGoodsReceipt(ctx context.Context, req model.CreateG
 
 		poItem := poItems[item.POItemID]
 		_, err = tx.Exec(ctx,
-			`UPDATE products SET cost = $1, updated_at = NOW() WHERE id = $2`,
+			`UPDATE products
+			 SET purchase_cost = $1,
+			     cost = ROUND(($1 + COALESCE(overhead_cost, 0))::numeric, 2),
+			     updated_at = NOW()
+			 WHERE id = $2`,
 			poItem.UnitPrice, item.ProductID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to update product cost: %w", err)

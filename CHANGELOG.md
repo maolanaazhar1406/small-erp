@@ -50,6 +50,18 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
   - Script utilitas `scripts/truncate_transactions.sql` untuk mengosongkan data transaksi (laporan jadi 0) tanpa menghapus master data.
 - **Guard**
   - Ditolak jika produk+gudang sudah memiliki `stock_movements` atau qty inventory sudah tidak nol (mencegah duplikasi saldo awal).
+
+### 2026-12-30 — Rumus HPP produk (harga beli + overhead) untuk harga jual & nilai persediaan
+
+- **Added**
+  - Migration `000011_product_hpp.up.sql` & `.down.sql`: kolom `products.purchase_cost`, `products.overhead_cost`, `products.margin_percent` (backfill `purchase_cost` dari `cost` lama).
+  - Field HPP pada API produk: `purchase_cost`, `overhead_cost`, `margin_percent`.
+- **Changed**
+  - Rumus HPP diterapkan di backend (`product_repo.normalizeProductHPP`): **HPP (`cost`) = purchase_cost + overhead_cost**; **Harga jual (`price`) = HPP × (1 + margin_percent/100)** saat margin diisi.
+  - Goods receipt tidak lagi menimpa HPP dengan harga beli saja; sekarang update `purchase_cost` lalu hitung ulang `cost = purchase_cost + overhead_cost` (overhead tetap dipertahankan).
+  - `cost` tetap dipakai sebagai nilai HPP final untuk COGS/jurnal persediaan.
+- **Validation**
+  - `go test ./... -count=1` lulus; smoke API create/update produk menghitung HPP dan harga jual sesuai rumus.
 - **Validation**
   - `gofmt`, `go test ./... -count=1`, `go build ./cmd/server`, migration `up`/`down`/`up` pada database terisolasi, unit/integration repository (`REPORT_TEST_DATABASE_URL`, `SALES_TEST_DATABASE_URL`), smoke test, dan integration test API lulus.
 
