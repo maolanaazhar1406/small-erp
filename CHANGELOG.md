@@ -4,6 +4,23 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
 
 ## Unreleased
 
+### 2026-12-31 — Multi-company, RLS, dan fondasi HRIS (schema `hr`) + FE web HRIS/ESS
+
+- **Added**
+  - Migration `000014_multi_company_and_rbac`: tabel `erp.companies`, `erp.user_companies` (role/default per company), kolom `company_id` pada tabel bisnis, RLS `company_isolation`, permission HRIS (`companies:*`, `hr:employees:*`, `hr:organization:*`, `hr:attendance:*`, `hr:leave:*`, `hr:payroll:*`, `hr:reports:read`), role `employee`, perbaikan role `hr` (tanpa `users:*`/`roles:*`), seed company default + membership admin.
+  - Migration `000015_hr_foundation`: schema `hr` (departemen, job, lokasi, shift, worker, assignment effective-dated, absensi web/raw events/timesheet, jenis cuti/plan/ledger/request, komponen gaji/kompensasi/pengaturan pajak-bracket/payroll run/item/slip/disbursement, outbox, notification, HR audit changes), trigger append-only untuk `hr.leave_balance_ledger` dan `hr.raw_time_events`, RLS seluruh tabel `hr`, seed data HR default per company.
+  - Migration `000016_app_role_rls`: role `erp_app` (NOSUPERUSER/NOBYPASSRLS) + grant schema `erp`/`hr` agar RLS ditegakkan; koneksi aplikasi menjalankan `SET ROLE erp_app` per sesi.
+  - Package `internal/tenant` (company context), `internal/hris` (kalkulasi PPh 21/BPJS + unit test), `internal/repository/company_repo.go`, `hr_repo.go`, `hr_attendance_repo.go`, `hr_leave_repo.go`, `hr_ess_repo.go`, `hr_payroll_repo.go`; handler `company.go`, `hr_handler.go`, `hr_attendance.go`, `hr_leave.go`, `hr_payroll.go`, `hr_ess.go`.
+  - Endpoint: `/api/v1/companies` (list/create/get/update/members), `/api/v1/auth/switch-company`, `/api/v1/hr/*` (org, worker, assignment, attendance, leave, payroll, outbox), `/api/v1/ess/*` (summary, profile, leave, payslips, notifications).
+  - ESS otomatis untuk semua role/user via `EnsureWorkerForUser`; company baru otomatis diprovisi data HR default (departemen, lokasi, shift, jenis cuti, komponen gaji, pengaturan payroll, bracket pajak).
+  - Payroll MVP: PPh 21 disetahunkan + PTKP + biaya jabatan + bracket progresif berversi; BPJS Kesehatan/JHT/JP dengan tarif & cap configurable; alur run `draft → calculated → approved → paid`; slip digital ESS + notifikasi; **bank export CSV SIMULASI** bertanda `SIMULATED` (bukan transfer nyata) dengan `is_simulated=true` dan header `X-Bank-Export-Simulated`.
+  - Handler `CompanyHandler` + audit middleware sadar company dengan masking PII/amount; JWT memuat `company_id/company_code/company_name/companies`; refresh cookie menyimpan company aktif.
+- **Changed**
+  - Audit log, user repo, auth/session, router, database pool disesuaikan untuk multi-company dan RLS.
+  - Dokumentasi `action_plan/hris-integration-plan.md` §13, `README.md`, `AGENTS.md` diselaraskan dengan keputusan Fase 0 (schema `erp`+`hr`, multi-company, web-only, simulasi bank export, rekomendasi storage/notifikasi).
+- **Validation**
+  - `go test ./... -count=1`, `go build ./...`, `gofmt` lulus; migration fresh hingga versi 16 dan rollback/up 14–15 terverifikasi; smoke E2E login/company switch/RLS/ESS/absensi/cuti/payroll/slip/CSV simulasi lulus.
+
 ### 2026-12-31 — Pemisahan schema database: tabel ERP dipindahkan ke schema `erp`
 
 - **Added**

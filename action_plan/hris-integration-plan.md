@@ -679,3 +679,37 @@ Total sekitar **29–40 minggu** mengikuti estimasi blueprint (di luar Fase 0) u
 - `internal/model/user.go`, `common.go`, `finance.go`
 - `internal/repository/user_repo.go`, `finance_repo.go`
 - `migrations/000001_init_schema.up.sql` s.d. `000013_move_erp_tables_to_erp_schema.up.sql`
+
+
+---
+
+## 13. Status Implementasi Fase 0 (2026-12-31) — Keputusan Final & Catatan Aktual
+
+Bagian ini mencatat keputusan yang sudah disetujui dan diimplementasikan; berlaku sebagai update atas bagian sebelumnya.
+
+### 13.1 Keputusan yang Sudah Diimplementasikan
+- **Multi-company**: `erp.companies` + `erp.user_companies` (role/default per company), `company_id` di seluruh tabel bisnis ERP/HRIS, RLS `company_isolation` dengan `current_setting('app.current_company_id', true)` fallback `1`, dan role aplikasi `erp_app` (`SET ROLE erp_app` pada setiap koneksi via pgxpool hooks di `internal/database/database.go`). `erp.companies`/`erp.user_companies`, users/roles/permissions global sengaja tanpa RLS.
+- **Auth**: JWT memuat `company_id`, `company_code`, `company_name`, `companies`; login memilih company/role; refresh cookie menyimpan company aktif; endpoint `POST /api/v1/auth/switch-company`; frontend memiliki Company Switcher di Topbar.
+- **Migration**: `000013` memindahkan tabel ERP ke schema `erp`; `000014` multi-company/RLS/RBAC; `000015` schema `hr` (org, worker/assignment, absensi web, cuti + ledger append-only, payroll MVP, outbox, notification, audit) + seed + trigger; `000016` role/grant `erp_app`. `public` hanya `schema_migrations`/objek sistem.
+- **RBAC HRIS**: `companies:read/manage`, `hr:employees:*`, `hr:organization:read/manage`, `hr:attendance:read/manage`, `hr:leave:read/manage/approve`, `hr:payroll:read/manage/approve`, `hr:reports:read`; role `hr` kehilangan `users:*`/`roles:*`; role baru `employee`; admin/manager/finance dipetakan sesuai migration `000014`.
+- **ESS semua role**: setiap user yang login dan mengakses fitur ESS otomatis dibuatkan worker di company aktif (`EnsureWorkerForUser`); fitur operasional HR/payroll/approval tetap berbasis permission. Fitur ESS (web): ringkasan, profil, absensi, cuti, saldo cuti, slip gaji, notifikasi.
+- **Absensi web-only**: clock-in/out dari browser tanpa GPS/QR/fingerprint; `hr.raw_time_events` append-only via trigger; timesheet dihitung otomatis (worked/late/overtime) dan finalisasi menerbitkan `attendance.timesheet.finalized` ke outbox.
+- **Cuti**: jenis cuti configurable, plan/akrual tahunan, ledger append-only, pengajuan ESS, `approve`/`reject`/`cancel`, event `leave.approved` ke outbox, notifikasi in-app.
+- **Payroll MVP Indonesia**: komponen gaji & kompensasi effective-dated, pengaturan payroll berversi di DB (PTKP, BPJS Kesehatan/JHT/JP tarif & cap, biaya jabatan), bracket PPh 21 progresif berversi, kalkulasi PPh 21 disetahunkan (`internal/hris/payroll.go` + unit test), run `draft → calculated → approved → paid`, slip digital ESS, notifikasi, outbox.
+- **Bank export SIMULASI**: disburse membuat CSV dummy bertanda `SIMULATED`/batch `SIM-...`/catatan “NOT A REAL BANK INSTRUCTION”, status run menjadi `paid`, slip/notifikasi/outbox dibuat; **tidak ada** pengiriman ke bank nyata/payment gateway. Endpoint unduh: `GET /api/v1/hr/payroll/runs/{id}/disbursement` (JSON) atau `?download=1` (CSV).
+- **Frontend** (`fe-erp/erp-fe`): menu HRIS/Penggajian/ESS sesuai role+permission, halaman `/ess`, `/hr/attendance`, `/hr/leave`, `/hr/payroll`, `/companies`, resource HR generik (departemen, jabatan, lokasi, shift, karyawan, jenis cuti, komponen gaji, kompensasi, slip gaji). Verifikasi: `npm run build` dan `npm test` (50 test) lulus.
+- **Backend verifikasi**: `go test ./... -count=1`, `go build ./...`, migration fresh siklus hingga versi 16, smoke E2E multi-company/RLS/ESS/absensi/cuti/payroll/slip/CSV simulasi lulus.
+
+### 13.2 Belum Diimplementasikan / Ditunda
+- Workflow engine multi-level versioned (`job_level` + `department`) — MVP approval cuti satu tingkat via permission `hr:leave:approve`.
+- Broker eksternal (RabbitMQ/Kafka), Temporal/Camunda, Redis, object storage, email gateway nyata — saat ini outbox DB (`hr.outbox_events`) dan notifikasi in-app.
+- Performance/ATS/analytics lanjutan; koreksi absensi terstruktur; integrasi payroll ke jurnal Finance otomatis (belum diposting); laporan pajak/BPJS resmi.
+- Integrasi bank/payment gateway nyata — tetap **SIMULASI** sesuai keputusan.
+- Review konsultan payroll atas rumus PPh 21/BPJS sebelum produksi (MVP mengabaikan rapel, THR/bonus, pesangon, kredit pajak tahunan, e-Bupot).
+
+### 13.3 Rekomendasi Storage & Notifikasi (belum final)
+- **Object storage**: S3-compatible — MinIO (self-hosted, biaya rendah) atau Cloudflare R2 (tanpa egress) / AWS S3 ap-southeast-3 Jakarta; private bucket, presigned URL singkat, enkripsi at-rest + TLS, prefix per `company_id`, lifecycle/versioning.
+- **Email transaksional**: Amazon SES (ap-southeast-1/3) atau Postmark/SendGrid; fallback SMTP; SPF/DKIM/DMARC; jangan kirim PII berlebihan.
+- **Notifikasi in-app**: tabel `hr.notifications` (sudah jalan) + polling/refresh; **tanpa** push mobile (web-only).
+- **WhatsApp opsional fase lanjut**: Meta Cloud API/Twilio dengan consent & template.
+- Kredensial hanya via secret manager/env; keputusan final menunggu persetujuan biaya/operasional.

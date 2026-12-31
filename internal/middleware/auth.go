@@ -7,6 +7,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/user/small-erp/internal/model"
+	"github.com/user/small-erp/internal/tenant"
 )
 
 type contextKey string
@@ -16,13 +17,25 @@ const (
 	UsernameKey    contextKey = "username"
 	RoleKey        contextKey = "role"
 	PermissionsKey contextKey = "permissions"
+	CompanyIDKey   contextKey = "company_id"
 )
 
+type CompanyAccess struct {
+	ID       int    `json:"id"`
+	Code     string `json:"code"`
+	Name     string `json:"name"`
+	RoleName string `json:"role_name,omitempty"`
+}
+
 type Claims struct {
-	UserID      int      `json:"user_id"`
-	Username    string   `json:"username"`
-	Role        string   `json:"role"`
-	Permissions []string `json:"permissions"`
+	UserID      int             `json:"user_id"`
+	Username    string          `json:"username"`
+	Role        string          `json:"role"`
+	CompanyID   int             `json:"company_id,omitempty"`
+	CompanyCode string          `json:"company_code,omitempty"`
+	CompanyName string          `json:"company_name,omitempty"`
+	Companies   []CompanyAccess `json:"companies,omitempty"`
+	Permissions []string        `json:"permissions"`
 	jwt.RegisteredClaims
 }
 
@@ -58,10 +71,16 @@ func Auth(jwtSecret string) func(http.Handler) http.Handler {
 			}
 
 			// Add claims to context
+			companyID := claims.CompanyID
+			if companyID <= 0 {
+				companyID = 1
+			}
 			ctx := context.WithValue(r.Context(), UserIDKey, claims.UserID)
 			ctx = context.WithValue(ctx, UsernameKey, claims.Username)
 			ctx = context.WithValue(ctx, RoleKey, claims.Role)
 			ctx = context.WithValue(ctx, PermissionsKey, claims.Permissions)
+			ctx = context.WithValue(ctx, CompanyIDKey, companyID)
+			ctx = tenant.WithCompanyID(ctx, companyID)
 
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
@@ -100,6 +119,22 @@ func GetUserIDFromContext(ctx context.Context) int {
 func GetUsernameFromContext(ctx context.Context) string {
 	if username, ok := ctx.Value(UsernameKey).(string); ok {
 		return username
+	}
+	return ""
+}
+
+// GetCompanyIDFromContext retrieves the active company id from context.
+func GetCompanyIDFromContext(ctx context.Context) int {
+	if id, ok := ctx.Value(CompanyIDKey).(int); ok && id > 0 {
+		return id
+	}
+	return tenant.CompanyID(ctx)
+}
+
+// GetRoleFromContext retrieves the active role name from context.
+func GetRoleFromContext(ctx context.Context) string {
+	if role, ok := ctx.Value(RoleKey).(string); ok {
+		return role
 	}
 	return ""
 }

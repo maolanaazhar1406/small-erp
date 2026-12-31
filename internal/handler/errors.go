@@ -28,6 +28,10 @@ func respondRepoError(w http.ResponseWriter, err error, notFoundMessage string) 
 	conflictMarkers := []string{
 		"already exists",
 		"already been",
+		"already finalized",
+		"already processed",
+		"already paid",
+		"already been processed",
 		"cannot delete",
 		"cannot be deleted",
 		"cannot update",

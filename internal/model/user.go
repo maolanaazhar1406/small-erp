@@ -31,13 +31,16 @@ type UpdateUserRequest struct {
 }
 
 type LoginRequest struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Username  string `json:"username"`
+	Password  string `json:"password"`
+	CompanyID int    `json:"company_id,omitempty"`
 }
 
 type LoginResponse struct {
-	Token string `json:"token"`
-	User  User   `json:"user"`
+	Token     string          `json:"token"`
+	User      User            `json:"user"`
+	Company   *CompanyAccess  `json:"company,omitempty"`
+	Companies []CompanyAccess `json:"companies,omitempty"`
 }
 
 type Role struct {

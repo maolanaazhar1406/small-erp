@@ -12,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/user/small-erp/internal/config"
 	"github.com/user/small-erp/internal/middleware"
+	"github.com/user/small-erp/internal/model"
+	"github.com/user/small-erp/internal/repository"
 )
 
 const (
@@ -22,16 +24,18 @@ const (
 )
 
 type SessionHandler struct {
-	db  *pgxpool.Pool
-	cfg *config.Config
+	db          *pgxpool.Pool
+	cfg         *config.Config
+	companyRepo *repository.CompanyRepo
 }
 
 func NewSessionHandler(db *pgxpool.Pool, cfg *config.Config) *SessionHandler {
-	return &SessionHandler{db: db, cfg: cfg}
+	return &SessionHandler{db: db, cfg: cfg, companyRepo: repository.NewCompanyRepo(db)}
 }
 
-// refreshClaims hanya menyimpan user ID di Subject
+// refreshClaims menyimpan user ID dan company aktif di Subject/CompanyID.
 type refreshClaims struct {
+	CompanyID int `json:"company_id,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -40,6 +44,8 @@ type sessionUser struct {
 	Username    string
 	Role        string
 	Permissions []string
+	Company     *model.CompanyAccess
+	Companies   []model.CompanyAccess
 }
 
 // Secret refresh dibuat berbeda dari access token,
@@ -49,9 +55,10 @@ func (h *SessionHandler) refreshKey() []byte {
 }
 
 // setRefreshCookie membuat refresh token baru dan memasangnya sebagai cookie HttpOnly.
-func (h *SessionHandler) setRefreshCookie(w http.ResponseWriter, userID any) error {
+func (h *SessionHandler) setRefreshCookie(w http.ResponseWriter, userID, companyID int) error {
 	now := time.Now()
 	claims := refreshClaims{
+		CompanyID: companyID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   fmt.Sprint(userID),
 			IssuedAt:  jwt.NewNumericDate(now),
@@ -86,37 +93,63 @@ func (h *SessionHandler) clearRefreshCookie(w http.ResponseWriter) {
 	})
 }
 
-// loadUser mengambil data terbaru dari database, termasuk permission
-func (h *SessionHandler) loadUser(ctx context.Context, id int64) (*sessionUser, error) {
-	const q = `
-		SELECT u.id, u.username, r.name,
-		       COALESCE(array_agg(p.name ORDER BY p.name) FILTER (WHERE p.id IS NOT NULL), '{}'::text[])
-		FROM users u
-		JOIN roles r ON r.id = u.role_id
-		LEFT JOIN role_permissions rp ON rp.role_id = r.id
-		LEFT JOIN permissions p ON p.id = rp.permission_id
-		WHERE u.id = $1 AND u.is_active = TRUE
-		GROUP BY u.id, u.username, r.name`
-
-	var su sessionUser
-	if err := h.db.QueryRow(ctx, q, id).Scan(&su.ID, &su.Username, &su.Role, &su.Permissions); err != nil {
+// loadUser mengambil data terbaru dari database, termasuk membership & permission.
+func (h *SessionHandler) loadUser(ctx context.Context, id int64, companyID int) (*sessionUser, error) {
+	var username string
+	if err := h.db.QueryRow(ctx, `SELECT username FROM erp.users WHERE id = $1 AND is_active = TRUE`, id).Scan(&username); err != nil {
 		return nil, err
 	}
-	return &su, nil
+
+	var membership *model.CompanyAccess
+	var err error
+	if companyID > 0 {
+		membership, err = h.companyRepo.FindMembership(ctx, int(id), companyID)
+	} else {
+		membership, err = h.companyRepo.FindDefaultMembership(ctx, int(id))
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := h.db.Query(ctx, `
+		SELECT p.name FROM erp.permissions p
+		JOIN erp.role_permissions rp ON rp.permission_id = p.id
+		WHERE rp.role_id = $1
+		ORDER BY p.name`, membership.RoleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	permissions := make([]string, 0)
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		permissions = append(permissions, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	companies, err := h.companyRepo.ListByUser(ctx, int(id))
+	if err != nil {
+		return nil, err
+	}
+
+	return &sessionUser{
+		ID:          id,
+		Username:    username,
+		Role:        membership.RoleName,
+		Permissions: permissions,
+		Company:     membership,
+		Companies:   companies,
+	}, nil
 }
 
 func (h *SessionHandler) signAccess(su *sessionUser) (string, error) {
-	now := time.Now()
-	claims := &middleware.Claims{
-		UserID:      int(su.ID),
-		Username:    su.Username,
-		Role:        su.Role,
-		Permissions: su.Permissions,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(now.Add(accessTTL)),
-			IssuedAt:  jwt.NewNumericDate(now),
-		},
-	}
+	user := &model.User{ID: int(su.ID), Username: su.Username, RoleID: su.Company.RoleID, RoleName: su.Role}
+	claims := buildAccessClaims(user, su.Company, su.Companies, su.Permissions, time.Now().Add(accessTTL))
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(h.cfg.JWTSecret))
 }
 
@@ -148,9 +181,8 @@ func (h *SessionHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Data diambil ulang dari database, jadi perubahan role langsung berlaku.
-	// Jika user dinonaktifkan, query ini gagal dan sesi ditolak.
-	su, err := h.loadUser(r.Context(), userID)
+	// Data diambil ulang dari database, jadi perubahan role/company langsung berlaku.
+	su, err := h.loadUser(r.Context(), userID, claims.CompanyID)
 	if err != nil {
 		h.clearRefreshCookie(w)
 		sessionJSON(w, http.StatusUnauthorized, false, "Sesi tidak valid, silakan login", nil)
@@ -163,13 +195,46 @@ func (h *SessionHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Rotasi: refresh token lama diganti yang baru
-	if err := h.setRefreshCookie(w, userID); err != nil {
+	// Rotasi: refresh token lama diganti yang baru dengan company aktif.
+	if err := h.setRefreshCookie(w, int(userID), su.Company.ID); err != nil {
 		sessionJSON(w, http.StatusInternalServerError, false, "Gagal membuat sesi", nil)
 		return
 	}
 
 	sessionJSON(w, http.StatusOK, true, "Token refreshed", map[string]any{"token": access})
+}
+
+// POST /api/v1/auth/switch-company (protected)
+func (h *SessionHandler) SwitchCompany(w http.ResponseWriter, r *http.Request) {
+	var req model.SwitchCompanyRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.CompanyID <= 0 {
+		model.RespondError(w, http.StatusBadRequest, "company_id is required")
+		return
+	}
+	userID := middleware.GetUserIDFromContext(r.Context())
+	if userID <= 0 {
+		model.RespondError(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+
+	su, err := h.loadUser(r.Context(), int64(userID), req.CompanyID)
+	if err != nil {
+		model.RespondError(w, http.StatusForbidden, "No active access to the selected company")
+		return
+	}
+	access, err := h.signAccess(su)
+	if err != nil {
+		model.RespondError(w, http.StatusInternalServerError, "Failed to generate token")
+		return
+	}
+	if err := h.setRefreshCookie(w, userID, su.Company.ID); err != nil {
+		model.RespondError(w, http.StatusInternalServerError, "Failed to update session")
+		return
+	}
+	model.RespondSuccess(w, http.StatusOK, "Company switched", map[string]any{
+		"token":   access,
+		"company": su.Company,
+	})
 }
 
 // POST /api/v1/auth/logout (publik)
