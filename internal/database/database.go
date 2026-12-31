@@ -9,10 +9,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func NewPool(databaseURL string) (*pgxpool.Pool, error) {
+func NewPool(databaseURL, searchPath string) (*pgxpool.Pool, error) {
 	config, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("unable to parse database URL: %w", err)
+	}
+
+	if searchPath != "" {
+		config.ConnConfig.RuntimeParams["search_path"] = searchPath
 	}
 
 	config.MaxConns = 20

@@ -66,6 +66,8 @@ Small ERP adalah backend REST monolitik untuk mengelola:
 ### Database
 
 - Gunakan migration, bukan perubahan skema manual permanen.
+- Tabel aplikasi ERP berada di schema `erp`; tabel HRIS berada di schema `hr`; jangan membuat tabel aplikasi baru di schema `public` (schema `public` hanya untuk objek sistem/extension dan `schema_migrations`).
+- Migration baru wajib menulis nama schema secara eksplisit (mis. `erp.products`, `hr.workers`) dan tidak boleh mengandalkan `search_path`; koneksi aplikasi memakai `DB_SEARCH_PATH` default `erp,public` untuk kompatibilitas query existing.
 - Gunakan foreign key, check constraint, unique constraint, dan index sesuai kebutuhan.
 - Lindungi counter dan nomor dokumen dari race condition.
 - Gunakan locking atau sequence untuk transaksi kritis.

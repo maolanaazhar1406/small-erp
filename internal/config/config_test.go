@@ -20,6 +20,9 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.DBPort != "5432" {
 		t.Errorf("expected default DBPort '5432', got '%s'", cfg.DBPort)
 	}
+	if cfg.DBSearchPath != "erp,public" {
+		t.Errorf("expected default DBSearchPath 'erp,public', got '%s'", cfg.DBSearchPath)
+	}
 	if cfg.JWTExpiryHours != 24 {
 		t.Errorf("expected default JWTExpiryHours 24, got %d", cfg.JWTExpiryHours)
 	}
@@ -28,10 +31,12 @@ func TestLoad_Defaults(t *testing.T) {
 func TestLoad_FromEnv(t *testing.T) {
 	os.Setenv("APP_PORT", "9090")
 	os.Setenv("APP_ENV", "production")
+	os.Setenv("DB_SEARCH_PATH", "custom,public")
 	os.Setenv("JWT_EXPIRY_HOURS", "48")
 	defer func() {
 		os.Unsetenv("APP_PORT")
 		os.Unsetenv("APP_ENV")
+		os.Unsetenv("DB_SEARCH_PATH")
 		os.Unsetenv("JWT_EXPIRY_HOURS")
 	}()
 
@@ -42,6 +47,9 @@ func TestLoad_FromEnv(t *testing.T) {
 	}
 	if cfg.AppEnv != "production" {
 		t.Errorf("expected AppEnv 'production', got '%s'", cfg.AppEnv)
+	}
+	if cfg.DBSearchPath != "custom,public" {
+		t.Errorf("expected DBSearchPath 'custom,public', got '%s'", cfg.DBSearchPath)
 	}
 	if cfg.JWTExpiryHours != 48 {
 		t.Errorf("expected JWTExpiryHours 48, got %d", cfg.JWTExpiryHours)

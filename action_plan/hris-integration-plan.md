@@ -18,7 +18,7 @@ Bangun HRIS sebagai **bounded context / modul di dalam Small ERP (modular monoli
 
 - satu identitas login (`users`, JWT, refresh session),
 - satu RBAC dan mekanisme permission (`roles`, `permissions`, `role_permissions`),
-- satu database PostgreSQL (gunakan schema terpisah, yaitu `hr`),
+- satu database PostgreSQL (schema `erp` untuk ERP yang ada dan schema terpisah `hr` untuk HRIS),
 - satu audit log dan pola transaksi yang sama,
 - modul Finance yang sudah ada untuk posting jurnal payroll.
 
@@ -291,12 +291,14 @@ Di dalam tiap domain:
 - `repository` — query PostgreSQL, locking, constraint
 - `model` — request/response/domain
 
-Database: gunakan **schema PostgreSQL `hr`** agar tidak bercampur dengan tabel `public` yang ada:
+Database: gunakan **schema PostgreSQL `hr`** agar tidak bercampur dengan tabel ERP yang sudah dipindahkan ke schema `erp` (migrasi `000013`):
 
 ```sql
 CREATE SCHEMA IF NOT EXISTS hr;
 -- hr.workers, hr.assignments, hr.raw_time_events, hr.leave_requests, hr.payroll_runs, ...
 ```
+
+Koneksi aplikasi memakai `DB_SEARCH_PATH=erp,public` untuk query ERP existing; seluruh query/migrasi baru HR wajib menulis schema `hr.` secara eksplisit agar batas modul tetap jelas dan tidak bergantung pada `search_path`.
 
 Semua route baru di bawah `/api/v1/hr/*` (atau `/api/v1/attendance`, `/leave`, `/payroll` bila ingin sejajar modul ERP lain); pilih satu konvensi dan konsisten. Gunakan format response, pagination, dan error envelope yang sudah ada di `internal/model`.
 
@@ -350,7 +352,7 @@ Semua tabel di schema `hr`; nama entity mengikuti blueprint.
 
 - `hr.pay_components`: `name`, `type`, `calculation_formula`/`calculation_type`, `taxable`, aktif.
 - `hr.employee_compensations`: `worker_id`, `component_id`, `amount`/`rate`, `effective_from`, `effective_to` — effective-dated.
-- `hr.payroll_tax_configs`, `hr.bpjs_configs`: parameter berversi per tanggal berlaku (PTKP, tarif PPh 21, batas BPJS) — jangan gunakan `public.tax_rates` PPN.
+- `hr.payroll_tax_configs`, `hr.bpjs_configs`: parameter berversi per tanggal berlaku (PTKP, tarif PPh 21, batas BPJS) — jangan gunakan `erp.tax_rates` PPN.
 - `hr.payroll_runs`: `period`, `status` (`draft`, `calculated`, `reviewed`, `approved`, `posted`, `paid`, `closed`), total, approved_by/at, unique period.
 - `hr.payroll_items`: `payroll_run_id`, `worker_id`, gross, deductions, tax, bpjs, net; snapshot data worker/kompensasi saat run.
 - `hr.payroll_item_components`: rincian per komponen.
@@ -366,7 +368,7 @@ Semua tabel di schema `hr`; nama entity mengikuti blueprint.
 **Shared**
 
 - `outbox_events`: `event_id`, `event_type`, `occurred_at`, `schema_version`, payload, status/retry — ditulis dalam transaksi bisnis.
-- `audit_logs` (perluas `public.audit_logs`) atau `hr.audit_changes` dengan `before_data`/`after_data` JSONB (PII dimasking).
+- `audit_logs` (perluas `erp.audit_logs`) atau `hr.audit_changes` dengan `before_data`/`after_data` JSONB (PII dimasking).
 
 ### 6.4 RBAC, data scope, dan keamanan akses
 
@@ -676,4 +678,4 @@ Total sekitar **29–40 minggu** mengikuti estimasi blueprint (di luar Fase 0) u
 - `internal/handler/auth.go`, `session.go`, `user.go`
 - `internal/model/user.go`, `common.go`, `finance.go`
 - `internal/repository/user_repo.go`, `finance_repo.go`
-- `migrations/000001_init_schema.up.sql` s.d. `000012_add_business_roles.up.sql`
+- `migrations/000001_init_schema.up.sql` s.d. `000013_move_erp_tables_to_erp_schema.up.sql`

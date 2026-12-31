@@ -4,6 +4,21 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
 
 ## Unreleased
 
+### 2026-12-31 — Pemisahan schema database: tabel ERP dipindahkan ke schema `erp`
+
+- **Added**
+  - Migration `000013_move_erp_tables_to_erp_schema.up.sql` & `.down.sql`: membuat schema `erp` dan memindahkan seluruh 31 tabel aplikasi ERP dari `public` ke `erp` (auth/RBAC, master data, procurement, inventory, sales, finance, audit) tanpa mengubah data, constraint, index, atau sequence; down migration mengembalikan seluruh tabel ke `public` dan menghapus schema `erp`.
+  - Konfigurasi `DB_SEARCH_PATH` (default `erp,public`) pada `internal/config/config.go`, `compose.yaml`, dan `.env.example`; `internal/database/database.go` menerapkan nilai tersebut ke `RuntimeParams["search_path"]` koneksi pgx.
+  - Dokumentasi layout schema di `README.md`, `AGENTS.md`, dan `action_plan/hris-integration-plan.md`: schema `erp` untuk ERP, schema `hr` untuk HRIS, `public` hanya untuk objek sistem/extension dan tabel internal `schema_migrations`.
+- **Changed**
+  - `cmd/server/main.go` meneruskan `cfg.DBSearchPath` ke `database.NewPool` sehingga query repository existing tetap berjalan tanpa prefix schema.
+  - `scripts/truncate_transactions.sql` menetapkan `search_path TO erp, public` agar tetap berjalan setelah relokasi tabel.
+  - Migration baru wajib menulis nama schema secara eksplisit (mis. `erp.products`, `hr.workers`) dan tidak bergantung pada `search_path`; `schema_migrations` tetap di `public` agar riwayat migrasi aman.
+- **Validation**
+  - `go test ./... -count=1` dan `go build ./cmd/server` lulus.
+  - Siklus migrasi fresh `up` → `down 1` → `up` lulus: 31 tabel berada di `erp` dan hanya `schema_migrations` tersisa di `public`; insert/delete sequence setelah relokasi berhasil; upgrade database lokal existing ke versi 13 berhasil dan app sehat.
+  - Smoke test, integration test API, integration test repository, dan `scripts/truncate_transactions.sql` lulus pada database bersih hasil migrasi penuh. Catatan: smoke/integration test bersifat stateful terhadap data lama (mis. mengasumsikan AP id 1 belum lunas atau nama master unik), sehingga kegagalan pada database yang sudah terisi data test sebelumnya bukan regresi schema.
+
 ### 2026-12-31 — Rencana integrasi HRIS, evaluasi SSO, dan roadmap pengembangan
 
 - **Added**

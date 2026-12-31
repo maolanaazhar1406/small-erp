@@ -28,7 +28,7 @@ func main() {
 	cfg := config.Load()
 
 	// Connect to database
-	pool, err := database.NewPool(cfg.DatabaseURL())
+	pool, err := database.NewPool(cfg.DatabaseURL(), cfg.DBSearchPath)
 	if err != nil {
 		slog.Error("failed to create database pool", "error", err)
 		os.Exit(1)

@@ -15,6 +15,7 @@ type Config struct {
 	DBPassword     string
 	DBName         string
 	DBSSLMode      string
+	DBSearchPath   string
 	JWTSecret      string
 	JWTExpiryHours int
 }
@@ -29,6 +30,7 @@ func Load() *Config {
 		DBPassword:     getEnv("DB_PASSWORD", "erp_password"),
 		DBName:         getEnv("DB_NAME", "erp_db"),
 		DBSSLMode:      getEnv("DB_SSLMODE", "disable"),
+		DBSearchPath:   getEnv("DB_SEARCH_PATH", "erp,public"),
 		JWTSecret:      getEnv("JWT_SECRET", "default-secret-change-me"),
 		JWTExpiryHours: getEnvInt("JWT_EXPIRY_HOURS", 24),
 	}

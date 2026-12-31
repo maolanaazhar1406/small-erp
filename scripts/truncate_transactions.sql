@@ -7,6 +7,8 @@
 -- atau via docker:
 --   docker exec -i small-erp-db-1 psql -U erp_user -d erp_db < scripts/truncate_transactions.sql
 
+SET search_path TO erp, public;
+
 BEGIN;
 
 -- Detail/child tables dulu, lalu header transaksi.

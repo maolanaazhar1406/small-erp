@@ -105,6 +105,8 @@ This Small ERP system addresses common business operations for small to medium e
 
 ## Architecture
 
+**Database schema layout:** seluruh tabel aplikasi ERP berada di schema PostgreSQL `erp` (migrasi `000013`). Schema `public` hanya untuk objek sistem/extension dan tabel internal migrasi (`schema_migrations`), sedangkan schema `hr` disiapkan untuk modul HRIS berikutnya. Koneksi aplikasi memakai `DB_SEARCH_PATH=erp,public`, sehingga query repository tetap dapat memakai nama tabel tanpa prefix; migrasi baru wajib menulis nama schema secara eksplisit (mis. `erp.products`, `hr.workers`).
+
 ```
 ┌──────────────────────────────────────────────────┐
 │                   HTTP Client                     │
@@ -394,6 +396,7 @@ See `.env.example` for all configuration options. Key variables:
 | `DB_USER` | `erp_user` | Database user |
 | `DB_PASSWORD` | `erp_password` | Database password |
 | `DB_NAME` | `erp_db` | Database name |
+| `DB_SEARCH_PATH` | `erp,public` | PostgreSQL search path aplikasi; tabel ERP berada di schema `erp` |
 | `JWT_SECRET` | - | JWT signing secret (**change in production!**) |
 | `JWT_EXPIRY_HOURS` | `24` | Token expiry in hours |
 
