@@ -4,6 +4,17 @@ Dokumen ini mencatat perubahan proyek secara kronologis. Format mengikuti prinsi
 
 ## Unreleased
 
+### 2026-12-31 — Rencana integrasi HRIS, evaluasi SSO, dan roadmap pengembangan
+
+- **Added**
+  - Dokumen `action_plan/hris-integration-plan.md`: analisis struktur Small ERP, evaluasi pendekatan SSO vs modular monolith, gap analysis fitur HR, rekomendasi arsitektur target (schema `hr`, RBAC/data scope, integrasi payroll–Finance, outbox), rencana pengembangan 6 fase, risiko, dan keputusan yang perlu dikonfirmasi.
+  - Temuan utama: integrasi HRIS melalui SSO tidak disarankan untuk kondisi saat ini; HRIS direkomendasikan menjadi bounded context di dalam Small ERP dengan reuse auth/RBAC/audit/Finance.
+- **Changed**
+  - Rencana diselaraskan dengan seluruh dokumen di `talentaflow-hris/` (`BLUEPRINT.md`, `AGENTS.md`, `TODO.md`, `README.md`, `CHANGELOG.md`): seluruh FR (FR-CHR, FR-ATT, FR-LV, FR-PAY, FR-PERF, FR-ATS, FR-AN), prinsip P1–P8, alur bisnis, event, RBAC, NFR, roadmap 5 fase, dan risiko.
+  - Scope akses difokuskan ke **web-only**: Mobile ESS diadaptasi menjadi Web ESS, clock-in/out via web (manual/QR/browser geolocation opsional/fingerprint), notifikasi in-app/email; mobile app native, offline mobile, background GPS, dan push mobile (FCM/APNs) dinyatakan di luar scope.
+- **Docs**
+  - Tidak ada perubahan kode aplikasi; dokumen ini menjadi dasar keputusan arsitektur sebelum implementasi Fase 0.
+
 ### 2026-12-30 — Kelengkapan CRUD transaksi, approval retur, audit log, dan perbaikan integritas data
 
 - **Added**
